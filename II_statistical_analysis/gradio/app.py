@@ -1651,12 +1651,18 @@ def load_detail_embed(
         normalize_seats, normalize_sentences, parties, show_values_value, color_max,
         *trend_values,
     )
+    is_heatmap = plot_type == HEATMAP
     return (
-        plot_type, custom_dates, period_value,
+        plot_type, gr.update(value=custom_dates, info=SEAT_WEIGHTING_INFO if custom_dates else ""),
+        gr.update(value=period_value, visible=not custom_dates),
         gr.update(value=start_value, visible=custom_dates),
         gr.update(value=end_value, visible=custom_dates),
-        normalize_seats, normalize_sentences, parties, show_values_value, color_max,
-        *trend_values, plot, summary, coalitions,
+        normalize_seats, gr.update(value=normalize_sentences, visible=is_heatmap), parties,
+        gr.update(value=show_values_value, visible=is_heatmap), color_max,
+        *trend_values, gr.update(value=plot, elem_classes=["heatmap-plot"] if is_heatmap else []),
+        summary, coalitions,
+        gr.update(visible=plot_type != RELATION_TREND),
+        gr.update(visible=plot_type == RELATION_TREND),
     )
 
 
@@ -2211,7 +2217,7 @@ def build_app() -> gr.Blocks:
             inputs=latest_inputs,
             outputs=latest_outputs,
         )
-        latest_view.change(
+        latest_view.input(
             render_latest_board,
             inputs=latest_inputs,
             outputs=latest_outputs,
@@ -2247,34 +2253,49 @@ def build_app() -> gr.Blocks:
             render_detail_plot, inputs=detail_inputs,
             outputs=[detail_plot, detail_summary, detail_coalitions],
         )
+        # One load event for all tabs: an embed computes its own view only, while the
+        # dashboard fills one tab after the other.
+        tab_loaders = [
+            ("timeline", load_year_embed, [start_year, end_year, year_normalize_seats],
+             [year_plot_type, year_range_preset, start_year, end_year,
+              year_normalize_seats, year_plot]),
+            ("relationships", load_detail_embed,
+             [custom_dates, period, start_date, end_date, normalize_seats,
+              normalize_sentences, selected_parties, show_values, *trend_inputs],
+             [detail_plot_type, custom_dates, period, start_date, end_date,
+              normalize_seats, normalize_sentences, selected_parties, show_values,
+              detail_color_max, *trend_inputs, detail_plot, detail_summary, detail_coalitions,
+              matrix_controls, trend_controls]),
+            ("current", load_latest_embed, [latest_callout_count],
+             [latest_view, latest_summary, latest_plot, latest_callouts]),
+            ("people", load_interruptor_embed, interruptor_inputs,
+             [interruptor_preset, interruptor_start, interruptor_end, *interruptor_outputs]),
+        ]
+        load_outputs = [output for *_, outputs in tab_loaders for output in outputs]
+
+        def load_tabs(request: gr.Request, *values):
+            query = request.query_params
+            requested = query.get("view") if query.get("embed") == "1" else None
+            if requested not in {view for view, *_ in tab_loaders}:
+                requested = None
+            values = iter(values)
+            offset = 0
+            for view, loader, inputs, outputs in tab_loaders:
+                arguments = [next(values) for _ in inputs]
+                if requested in (None, view):
+                    updates = [gr.skip() for _ in load_outputs]
+                    updates[offset:offset + len(outputs)] = loader(*arguments, request)
+                    yield tuple(updates)
+                offset += len(outputs)
+
         dashboard.load(
-            load_year_embed,
-            inputs=[start_year, end_year, year_normalize_seats],
-            outputs=[year_plot_type, year_range_preset, start_year, end_year,
-                     year_normalize_seats, year_plot],
-        )
-        dashboard.load(
-            load_detail_embed,
-            inputs=[custom_dates, period, start_date, end_date, normalize_seats,
-                    normalize_sentences, selected_parties, show_values, *trend_inputs],
-            outputs=[detail_plot_type, custom_dates, period, start_date, end_date,
-                     normalize_seats, normalize_sentences, selected_parties, show_values,
-                     detail_color_max, *trend_inputs, detail_plot, detail_summary, detail_coalitions],
-        )
-        dashboard.load(
-            load_latest_embed,
-            inputs=latest_callout_count,
-            outputs=[latest_view, latest_summary, latest_plot, latest_callouts],
-        )
-        dashboard.load(
-            load_interruptor_embed,
-            inputs=interruptor_inputs,
-            outputs=[
-                interruptor_preset, interruptor_start, interruptor_end, *interruptor_outputs,
-            ],
+            load_tabs,
+            inputs=[value for _, _, inputs, _ in tab_loaders for value in inputs],
+            outputs=load_outputs,
         )
 
-        # .input, not .change: loading an embed must not reset its normalization.
+        # .input, not .change, for all controls: values set by the load event or by another
+        # handler must not trigger further renders or reset an embed's settings.
         year_plot_type.input(
             update_year_normalization,
             inputs=year_plot_type,
@@ -2284,7 +2305,7 @@ def build_app() -> gr.Blocks:
             inputs=year_inputs,
             outputs=year_plot,
         )
-        year_range_preset.change(
+        year_range_preset.input(
             apply_year_preset,
             inputs=[year_range_preset, start_year, end_year],
             outputs=[start_year, end_year],
@@ -2294,7 +2315,7 @@ def build_app() -> gr.Blocks:
             outputs=year_plot,
         )
         for year_input in [start_year, end_year]:
-            year_input.change(
+            year_input.input(
                 mark_custom_year_range,
                 inputs=[start_year, end_year],
                 outputs=year_range_preset,
@@ -2303,10 +2324,10 @@ def build_app() -> gr.Blocks:
                 inputs=year_inputs,
                 outputs=year_plot,
             )
-        year_normalize_seats.change(render_year_plot, inputs=year_inputs, outputs=year_plot)
+        year_normalize_seats.input(render_year_plot, inputs=year_inputs, outputs=year_plot)
 
         for control in [detail_plot_type, custom_dates]:
-            control.change(
+            control.input(
                 update_detail_controls,
                 inputs=[detail_plot_type, custom_dates],
                 outputs=[period, period_info, custom_dates, start_date, end_date, normalize_sentences, show_values, detail_plot,
@@ -2316,7 +2337,7 @@ def build_app() -> gr.Blocks:
                 inputs=detail_inputs,
                 outputs=[detail_plot, detail_summary, detail_coalitions],
             )
-        period.change(
+        period.input(
             update_period,
             inputs=period,
             outputs=[period_info, selected_parties],
@@ -2333,7 +2354,7 @@ def build_app() -> gr.Blocks:
             selected_parties,
             show_values,
         ]:
-            control.change(
+            control.input(
                 render_detail_plot,
                 inputs=detail_inputs,
                 outputs=[detail_plot, detail_summary, detail_coalitions],
