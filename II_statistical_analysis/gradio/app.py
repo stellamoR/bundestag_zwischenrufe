@@ -649,7 +649,7 @@ def render_latest_board(view: str, callout_count: int) -> tuple[str, go.Figure, 
         return "Keine Daten im jüngsten Zeitraum.", empty_figure("Keine Daten."), ""
     callouts = rank_mixed_unique_callouts(frame, int(callout_count))
     summary = (
-        f"### Bundestag Aktuell\n"
+        f"### Die letzten 30 Tage im Bundestag\n"
         f"Neuester verfügbarer Protokolltag: **{end:%d.%m.%Y}** · "
         f"Zeitraum: **{start:%d.%m.%Y}–{end:%d.%m.%Y}** · "
         f"**{len(frame):,}** Zwischenrufe"
@@ -1137,7 +1137,7 @@ FORCE_LIGHT_MODE_JS = """
         people: "Wer ruft dazwischen?",
         timeline: "Entwicklung über Zeit",
         relationships: "Wer unterbricht wen?",
-        current: "Bundestag Aktuell",
+        current: "Die letzten 30 Tage im Bundestag",
     };
     const requestedLabel = tabLabels[requestedView];
     if (!requestedLabel) {
@@ -1688,45 +1688,6 @@ def build_app() -> gr.Blocks:
                             elem_classes=["control-section", "embed-exclude"],
                         )
                         detail_coalitions = gr.HTML(elem_classes="embed-exclude")
-            with gr.Tab("Bundestag Aktuell", elem_classes="latest-tab"):
-                latest_callout_count = gr.State(value=INITIAL_CALLOUT_COUNT)
-                latest_summary = gr.Markdown(elem_classes="embed-exclude")
-                with gr.Row(elem_classes="desktop-row"):
-                    with gr.Column(
-                        scale=1, elem_classes=["control-panel", "latest-controls"],
-                    ):
-                        gr.Markdown(
-                            "### Darstellung",
-                            elem_classes=["control-section", "embed-plot-type"],
-                        )
-                        latest_view = gr.Radio(
-                            choices=LATEST_VIEW_CHOICES,
-                            value=LATEST_DAILY_STACK,
-                            show_label=False,
-                            elem_classes="embed-plot-type",
-                        )
-                        gr.Markdown("### Zeitraum", elem_classes="control-section")
-                        gr.Markdown(
-                            "Die Auswahl endet am neuesten verfügbaren Protokolltag und umfasst "
-                            "die 30 vorhergehenden Kalendertage."
-                        )
-                        refresh_latest = gr.Button(
-                            "Ansicht aktualisieren", variant="primary",
-                            elem_classes="embed-refresh",
-                        )
-                    with gr.Column(scale=2, elem_classes="plot-panel"):
-                        latest_plot = gr.Plot(show_label=False, elem_classes="latest-plot")
-                with gr.Column(elem_classes="latest-examples"):
-                    gr.Markdown("## Interessante Zurufe")
-                    gr.Markdown(
-                        "Automatisch ausgewählt: ungefähr 80 % negativ und 20 % positiv "
-                        "eingeordnete, möglichst unterschiedliche Zurufe. Ironie oder fehlender "
-                        "Kontext können übersehen werden.",
-                        elem_classes="dashboard-subtitle",
-                    )
-                    latest_callouts = gr.Markdown(elem_classes="callout-list")
-                    load_more_callouts = gr.Button("Mehr Zwischenrufe laden")
-
             with gr.Tab("Wer ruft dazwischen?"):
                 interruptor_summary = gr.Markdown(elem_classes="people-summary")
                 with gr.Row(elem_classes=["desktop-row", "people-row"]):
@@ -1775,6 +1736,45 @@ def build_app() -> gr.Blocks:
                     "jeweils verlinkte Originalprotokoll.",
                     elem_classes="source-notice",
                 )
+
+            with gr.Tab("Die letzten 30 Tage im Bundestag", elem_classes="latest-tab"):
+                latest_callout_count = gr.State(value=INITIAL_CALLOUT_COUNT)
+                latest_summary = gr.Markdown(elem_classes="embed-exclude")
+                with gr.Row(elem_classes="desktop-row"):
+                    with gr.Column(
+                        scale=1, elem_classes=["control-panel", "latest-controls"],
+                    ):
+                        gr.Markdown(
+                            "### Darstellung",
+                            elem_classes=["control-section", "embed-plot-type"],
+                        )
+                        latest_view = gr.Radio(
+                            choices=LATEST_VIEW_CHOICES,
+                            value=LATEST_DAILY_STACK,
+                            show_label=False,
+                            elem_classes="embed-plot-type",
+                        )
+                        gr.Markdown("### Zeitraum", elem_classes="control-section")
+                        gr.Markdown(
+                            "Die Auswahl endet am neuesten verfügbaren Protokolltag und umfasst "
+                            "die 30 vorhergehenden Kalendertage."
+                        )
+                        refresh_latest = gr.Button(
+                            "Ansicht aktualisieren", variant="primary",
+                            elem_classes="embed-refresh",
+                        )
+                    with gr.Column(scale=2, elem_classes="plot-panel"):
+                        latest_plot = gr.Plot(show_label=False, elem_classes="latest-plot")
+                with gr.Column(elem_classes="latest-examples"):
+                    gr.Markdown("## Interessante Zurufe")
+                    gr.Markdown(
+                        "Automatisch ausgewählt: ungefähr 80 % negativ und 20 % positiv "
+                        "eingeordnete, möglichst unterschiedliche Zurufe. Ironie oder fehlender "
+                        "Kontext können übersehen werden.",
+                        elem_classes="dashboard-subtitle",
+                    )
+                    latest_callouts = gr.Markdown(elem_classes="callout-list")
+                    load_more_callouts = gr.Button("Mehr Zwischenrufe laden")
 
         with gr.Accordion(
             "Fehler melden oder Korrektur vorschlagen",
