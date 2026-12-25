@@ -699,6 +699,144 @@ def parse_date_range(start_value: str, end_value: str) -> tuple[pd.Timestamp, pd
     return start, end
 
 
+GERMAN_STOP_WORDS = {
+    "aber", "alle", "als", "also", "am", "an", "auch", "auf", "aus", "bei",
+    "bin", "bis", "da", "das", "dass", "dem", "den", "der", "des", "die",
+    "doch", "du", "ein", "eine", "einem", "einen", "einer", "es", "für",
+    "hat", "haben", "hier", "ich", "im", "in", "ist", "ja", "man", "mit",
+    "nein", "nicht", "noch", "nun", "nur", "oder", "sich", "sie", "sind",
+    "so", "und", "uns", "von", "war", "was", "wenn", "wie", "wir", "zu",
+    "zum", "zur",
+}
+
+
+def representative_interruptions(frame: pd.DataFrame, person: str, limit: int = 6) -> str:
+    candidates = frame.loc[
+        frame["comment_name"].eq(person) & frame["comment_text"].fillna("").str.strip().ne("")
+    ].copy()
+    candidates = candidates.loc[~candidates["comment_text"].map(normalized_callout).duplicated()]
+    if candidates.empty:
+        return "*Keine transkribierten Beispielzurufe vorhanden.*"
+    vectorizer = TfidfVectorizer(
+        lowercase=True, stop_words=sorted(GERMAN_STOP_WORDS),
+        ngram_range=(1, 2), sublinear_tf=True,
+    )
+    try:
+        features = vectorizer.fit_transform(candidates["comment_text"].astype(str))
+    except ValueError:
+        selected = candidates.head(limit)
+    else:
+        # Favor concrete remarks and penalize repetition across the selection.
+        word_counts = np.asarray((features > 0).sum(axis=1)).ravel()
+        scores = np.minimum(word_counts / 12, 1.0)
+        similarity = np.zeros(len(candidates))
+        chosen = []
+        for _ in range(min(limit, len(candidates))):
+            index = int(np.argmax(scores - similarity))
+            chosen.append(index)
+            scores[index] = -np.inf
+            similarity = np.maximum(similarity, (features @ features[index].T).toarray().ravel())
+        selected = candidates.iloc[chosen]
+    entries = []
+    for _, row in selected.iterrows():
+        text = html.escape(str(row["comment_text"]))
+        party = html.escape(str(row["comment_party"]))
+        speaker = html.escape(str(row["interrupted_speaker"]))
+        speaker_party = html.escape(str(row["interrupted_speaker_party"]))
+        if "protocol_id" in row and pd.notna(row["protocol_id"]):
+            period, sitting = str(row["protocol_id"]).split("/", maxsplit=1)
+            protocol_label = f"BT-PlPr. {int(period)}/{int(sitting)}"
+            protocol_url = (
+                f"https://dserver.bundestag.de/btp/{int(period)}/"
+                f"{int(period):02d}{int(sitting):03d}.pdf"
+            )
+        else:
+            protocol_label = "Quelle: Deutscher Bundestag"
+            protocol_url = "https://www.bundestag.de/services/opendata"
+        entries.append(
+            f"> **„{text}“**\n>\n"
+            f"> {row['date']:%d.%m.%Y} · **{html.escape(person)} ({party})** "
+            f"während der Rede von **{speaker} ({speaker_party})** · "
+            f"[{protocol_label}]({protocol_url})"
+        )
+    return "\n\n".join(entries)
+
+
+def interruptor_date_controls(custom_dates: bool):
+    return gr.update(visible=not custom_dates), gr.update(visible=custom_dates)
+
+
+def load_interruptor_embed(
+    custom_dates: bool, period: str, start: str, end: str,
+    person: str | None, request: gr.Request,
+):
+    query = request.query_params
+    if query.get("embed") == "1" and query.get("view") == "people":
+        requested_period = str(query.get("period", period))
+        period = requested_period if requested_period in DATA.periods else DEFAULT_PERIOD
+        custom_dates = any(key in query for key in ("start", "end", "start_date", "end_date"))
+        start = query.get("start") or query.get("start_date") or start
+        end = query.get("end") or query.get("end_date") or end
+        person = query.get("person") or person
+    _, date_row = interruptor_date_controls(custom_dates)
+    return (
+        custom_dates, gr.update(value=period, visible=not custom_dates),
+        date_row, start, end,
+        *render_interruptors(custom_dates, period, start, end, person),
+    )
+
+
+def render_interruptors(
+    custom_dates: bool, period: str, start_value: str, end_value: str,
+    selected_person: str | None,
+) -> tuple[str, go.Figure, dict, str]:
+    start, end = selected_range(not custom_dates, period, start_value, end_value)
+    frame = DATA.interruptions.loc[DATA.interruptions["date"].between(start, end)].copy()
+    named = frame.loc[
+        frame["comment_name"].notna()
+        & frame["comment_name"].ne("<unknown>")
+        & frame["comment_name"].astype(str).str.strip().ne("")
+    ]
+    if named.empty:
+        empty = empty_figure("Keine namentlich zugeordneten Zwischenrufe im Zeitraum.")
+        return "Keine Daten im gewählten Zeitraum.", empty, gr.update(choices=[], value=None), ""
+
+    ranking = (
+        named.groupby(["comment_name", "comment_party"]).size()
+        .rename("interruptions").reset_index()
+        .sort_values("interruptions", ascending=False)
+    )
+    totals = ranking.groupby("comment_name")["interruptions"].sum().sort_values(ascending=False)
+    people = totals.index.tolist()
+    person = selected_person if selected_person in people else people[0]
+    primary_parties = (
+        ranking.sort_values("interruptions", ascending=False)
+        .drop_duplicates("comment_name").set_index("comment_name")["comment_party"]
+    )
+    top = totals.head(20).sort_values()
+    parties = primary_parties.reindex(top.index)
+    figure = go.Figure(go.Bar(
+        x=top.values, y=top.index, orientation="h",
+        marker_color=[PARTY_COLORS.get(party, "#7a7a7a") for party in parties],
+        customdata=parties,
+        hovertemplate="%{y}<br>%{customdata}<br>%{x:,} Zwischenrufe<extra></extra>",
+    ))
+    figure.update_layout(
+        template=PLOT_TEMPLATE, height=620, title="Aktivste namentlich zugeordnete Zwischenrufende",
+        xaxis_title="Zwischenrufe", yaxis_title=None, showlegend=False,
+        margin={"l": 175, "r": 25, "t": 75, "b": 55},
+    )
+    summary = (
+        f"**{start:%d.%m.%Y}–{end:%d.%m.%Y}** · "
+        f"**{len(named):,}** namentlich zugeordnete Zwischenrufe · "
+        f"**{len(people):,}** Personen"
+    ).replace(",", ".")
+    return (
+        summary, figure, gr.update(choices=people, value=person),
+        representative_interruptions(named, person),
+    )
+
+
 def selected_range(use_period: bool, period: str, start_value: str,
                    end_value: str) -> tuple[pd.Timestamp, pd.Timestamp]:
     if use_period:
@@ -978,9 +1116,25 @@ FORCE_LIGHT_MODE_JS = """
     }
 
     const requestedView = embedMode ? url.searchParams.get("view") : null;
-    const controlsMode = url.searchParams.get("controls") || "open";
+    let controlsMode = url.searchParams.get("controls") || "open";
     const showControlsToggle = url.searchParams.get("toggle") !== "0";
+    if (embedMode && url.searchParams.has("options")) {
+        const availableOptions = {
+            timeline: ["period", "dates", "normalize"],
+            relationships: ["values", "period", "dates", "parties", "normalize", "seats", "sentences"],
+            people: ["period", "dates", "person"],
+        }[requestedView] || [];
+        const options = url.searchParams.get("options").toLowerCase().split(",")
+            .map((option) => option.trim())
+            .filter((option) => availableOptions.includes(option));
+        document.documentElement.classList.add("embed-limit-options");
+        options.forEach((option) => document.documentElement.classList.add(`embed-show-${option}`));
+        if (!options.length) {
+            controlsMode = "hidden";
+        }
+    }
     const tabLabels = {
+        people: "Wer ruft dazwischen?",
         timeline: "Entwicklung über Zeit",
         relationships: "Wer unterbricht wen?",
         current: "Bundestag Aktuell",
@@ -990,14 +1144,35 @@ FORCE_LIGHT_MODE_JS = """
         return;
     }
 
+    if (requestedView === "people") {
+        const plot = url.searchParams.get("plot");
+        document.documentElement.dataset.peoplePlot =
+            ["word-cloud", "examples"].includes(plot) ? "examples" : "ranking";
+    }
+
+    const showLatestExamples = requestedView === "current" && url.searchParams.get("examples") === "1";
+    document.documentElement.classList.toggle("embed-latest-examples", showLatestExamples);
+
+    const notifyParent = (element) => {
+        const height = Math.ceil(element.getBoundingClientRect().bottom + 2);
+        window.parent.postMessage({type: "bundestag-embed-height", height}, "*");
+    };
+
+    const observeEmbedHeight = (element) => {
+        if (!element.dataset.embedResizeObserver) {
+            element.dataset.embedResizeObserver = "1";
+            new ResizeObserver(() => notifyParent(element)).observe(element);
+        }
+        window.requestAnimationFrame(() => notifyParent(element));
+    };
+
     const applyEmbedLayout = () => {
-        const notifyParent = (row) => {
-            const height = Math.ceil(row.getBoundingClientRect().bottom + 2);
-            window.parent.postMessage(
-                {type: "bundestag-embed-height", height},
-                "*",
-            );
-        };
+        if (showLatestExamples) {
+            const latestTab = document.querySelector(".latest-tab");
+            if (latestTab?.offsetParent) {
+                observeEmbedHeight(latestTab);
+            }
+        }
 
         document.querySelectorAll(".control-panel").forEach((panel) => {
             if (panel.offsetParent === null) {
@@ -1012,6 +1187,16 @@ FORCE_LIGHT_MODE_JS = """
             }
 
             const row = panel.parentElement;
+            if (requestedView === "people" && panel.classList.contains("people-controls")) {
+                const plot = document.documentElement.dataset.peoplePlot;
+                const output = row.parentElement.querySelector(
+                    {ranking: ".people-ranking", examples: ".people-examples"}[plot]
+                );
+                if (output && output.parentElement !== row) {
+                    row.prepend(output);
+                    return applyEmbedLayout();
+                }
+            }
             let toggle = row.querySelector(".embed-controls-toggle");
             if (!toggle && controlsMode !== "hidden" && showControlsToggle) {
                 toggle = document.createElement("button");
@@ -1034,11 +1219,7 @@ FORCE_LIGHT_MODE_JS = """
                 toggle.setAttribute("aria-expanded", String(!collapsed));
             }
 
-            if (!row.dataset.embedResizeObserver) {
-                row.dataset.embedResizeObserver = "1";
-                new ResizeObserver(() => notifyParent(row)).observe(row);
-            }
-            window.requestAnimationFrame(() => notifyParent(row));
+            observeEmbedHeight(row);
         });
     };
 
@@ -1204,7 +1385,29 @@ CSS = f"""
 .coalition-dates span {{display: flex; flex-direction: column; white-space: nowrap;}}
 .coalition-dates small {{color: #707782; font-size: 0.68rem; line-height: 1.2; margin-bottom: 3px; text-transform: uppercase; letter-spacing: 0.04em;}}
 .coalition-empty {{padding: 14px 16px; background: #f4f5f7; border: 1px solid #dfe3e8; border-radius: 12px; color: #707782;}}
+.people-examples, .callout-list {{min-width: 0 !important; max-width: 100%;}}
+.people-row {{gap: 16px !important;}}
+html:not(.embed-mode) .people-row > .people-ranking {{
+  flex: 3 1 0 !important;
+  min-width: 0 !important;
+}}
+html:not(.embed-mode) .people-row > .people-examples {{
+  flex: 2 1 0 !important;
+}}
+@media (max-width: 1100px) {{
+  html:not(.embed-mode) .people-row {{flex-direction: column !important;}}
+  html:not(.embed-mode) .people-row > .people-ranking,
+  html:not(.embed-mode) .people-row > .people-examples {{
+    flex: 0 1 auto !important;
+    width: 100% !important;
+  }}
+}}
+.embed-mode .people-examples {{order: 1; width: 100%;}}
 .callout-list blockquote {{border-left: 4px solid #c9ced6; margin: 14px 0; padding: 10px 14px; background: #f7f8fa;}}
+.callout-list blockquote, .callout-list blockquote p, .callout-list blockquote a {{
+  white-space: normal !important;
+  overflow-wrap: anywhere;
+}}
 @media (max-width: 900px) {{
   .gradio-container {{width: calc(100% - 24px) !important;}}
   .desktop-row {{flex-direction: column !important; gap: 12px !important;}}
@@ -1232,13 +1435,37 @@ CSS = f"""
 
 
 EMBED_ONLY_CSS = """
+/* options=period,normalize,... in an embed URL limits which controls are offered. */
+.embed-limit-options:not(.embed-show-values) .option-values,
+.embed-limit-options:not(.embed-show-period) .option-period,
+.embed-limit-options:not(.embed-show-dates) .option-dates,
+.embed-limit-options:not(.embed-show-period):not(.embed-show-dates) .option-range,
+.embed-limit-options:not(.embed-show-parties) .option-parties,
+.embed-limit-options:not(.embed-show-person) .option-person,
+.embed-limit-options:not(.embed-show-normalize):not(.embed-show-seats) .option-seats,
+.embed-limit-options:not(.embed-show-normalize):not(.embed-show-sentences) .option-sentences,
+.embed-limit-options:not(.embed-show-normalize):not(.embed-show-seats):not(.embed-show-sentences) .option-normalize {
+  display: none !important;
+}
+/* Gradio draws a border around each control group, even once its controls are hidden. */
+.embed-limit-options .control-panel .form {
+  border: 0 !important;
+  background: none !important;
+  box-shadow: none !important;
+}
+.embed-mode .people-summary,
+.embed-mode[data-people-plot]:not([data-people-plot="ranking"]) .people-ranking,
+.embed-mode[data-people-plot]:not([data-people-plot="examples"]) .people-examples,
+.embed-mode:not(.embed-latest-examples) .latest-examples {
+  display: none !important;
+}
 .embed-mode .gradio-container {
   width: 100% !important;
   max-width: none !important;
   padding: 0 !important;
 }
 .embed-mode .title-row,
-.embed-mode .dashboard-subtitle,
+.embed-mode .dashboard-subtitle:not(.latest-examples .dashboard-subtitle),
 .embed-mode .info-panel,
 .embed-mode .tab-nav,
 .embed-mode .embed-hide,
@@ -1373,13 +1600,14 @@ def build_app() -> gr.Blocks:
                             show_label=False, allow_custom_value=False, filterable=False,
                             elem_classes="embed-plot-type",
                         )
-                        gr.Markdown("### Zeitraum", elem_classes="control-section")
+                        gr.Markdown("### Zeitraum", elem_classes=["control-section", "option-range"])
                         year_range_preset = gr.Dropdown(
                             choices=[CUSTOM_YEAR_RANGE, *YEAR_RANGE_PRESETS],
                             value=ALL_YEAR_RANGE, show_label=False,
                             allow_custom_value=False, filterable=False,
+                            elem_classes="option-period",
                         )
-                        with gr.Row(elem_classes="year-input-row"):
+                        with gr.Row(elem_classes=["year-input-row", "option-dates"]):
                             start_year = gr.Number(
                                 value=MIN_YEAR, label="Von", precision=0, step=1,
                                 minimum=MIN_YEAR, maximum=MAX_YEAR, min_width=0,
@@ -1388,11 +1616,12 @@ def build_app() -> gr.Blocks:
                                 value=MAX_YEAR, label="Bis", precision=0, step=1,
                                 minimum=MIN_YEAR, maximum=MAX_YEAR, min_width=0,
                             )
-                        gr.Markdown("### Normalisierung", elem_classes="control-section")
+                        gr.Markdown("### Normalisierung", elem_classes=["control-section", "option-normalize"])
                         year_normalize_seats = gr.Checkbox(
                             value=False,
                             label="Nach Sitzen der jeweiligen Partei normalisieren",
                             info="Gleicht unterschiedlich große Fraktionen aus.",
+                            elem_classes="option-normalize",
                         )
                         refresh_year = gr.Button(
                             "Diagramm aktualisieren", variant="primary",
@@ -1414,20 +1643,25 @@ def build_app() -> gr.Blocks:
                             value=HEATMAP, show_label=False,
                             allow_custom_value=False, filterable=False,
                             elem_classes="embed-plot-type")
-                        show_values = gr.Checkbox(value=False, label="Werte in der Heatmap anzeigen")
-                        gr.Markdown("### Zeitraum", elem_classes="control-section")
+                        show_values = gr.Checkbox(value=False, label="Werte in der Heatmap anzeigen",
+                                                  elem_classes="option-values")
+                        gr.Markdown("### Zeitraum", elem_classes=["control-section", "option-range"])
                         period = gr.Dropdown(
                             PERIOD_CHOICES, value=DEFAULT_PERIOD, show_label=False,
-                            allow_custom_value=False, filterable=False)
+                            allow_custom_value=False, filterable=False,
+                            elem_classes="option-period")
                         custom_dates = gr.Checkbox(
-                            value=False, label="Benutzerdefiniertes Start- und Enddatum")
+                            value=False, label="Benutzerdefiniertes Start- und Enddatum",
+                            elem_classes="option-dates")
                         start_date = gr.Textbox(value=str(DATA.min_date.date()), label="Startdatum",
-                                                info="JJJJ-MM-TT", visible="hidden")
+                                                info="JJJJ-MM-TT", visible="hidden",
+                                                elem_classes="option-dates")
                         end_date = gr.Textbox(value=str(DATA.max_date.date()), label="Enddatum",
-                                              info="JJJJ-MM-TT", visible="hidden")
+                                              info="JJJJ-MM-TT", visible="hidden",
+                                              elem_classes="option-dates")
                         period_info = gr.Markdown(
                             update_period_info(DEFAULT_PERIOD), visible=False)
-                        gr.Markdown("### Parteien", elem_classes="control-section")
+                        gr.Markdown("### Parteien", elem_classes=["control-section", "option-parties"])
                         selected_parties = gr.Dropdown(
                             choices=PARTIES,
                             value=default_parties(DEFAULT_PERIOD),
@@ -1435,10 +1669,13 @@ def build_app() -> gr.Blocks:
                             multiselect=True,
                             filterable=False,
                             info="Standard: Parteien mit Sitzen; fraktionslos abgewählt",
+                            elem_classes="option-parties",
                         )
-                        gr.Markdown("### Normalisierung", elem_classes="control-section")
-                        normalize_seats = gr.Checkbox(value=False, label="Nach Sitzen der unterbrechenden Partei normalisieren")
-                        normalize_sentences = gr.Checkbox(value=False, label="Nach gesprochenen Sätzen der unterbrochenen Partei normalisieren")
+                        gr.Markdown("### Normalisierung", elem_classes=["control-section", "option-normalize"])
+                        normalize_seats = gr.Checkbox(value=False, label="Nach Sitzen der unterbrechenden Partei normalisieren",
+                                                      elem_classes="option-seats")
+                        normalize_sentences = gr.Checkbox(value=False, label="Nach gesprochenen Sätzen der unterbrochenen Partei normalisieren",
+                                                          elem_classes="option-sentences")
                         refresh_detail = gr.Button(
                             "Diagramm aktualisieren", variant="primary",
                             elem_classes="embed-refresh",
@@ -1451,7 +1688,7 @@ def build_app() -> gr.Blocks:
                             elem_classes=["control-section", "embed-exclude"],
                         )
                         detail_coalitions = gr.HTML(elem_classes="embed-exclude")
-            with gr.Tab("Bundestag Aktuell"):
+            with gr.Tab("Bundestag Aktuell", elem_classes="latest-tab"):
                 latest_callout_count = gr.State(value=INITIAL_CALLOUT_COUNT)
                 latest_summary = gr.Markdown(elem_classes="embed-exclude")
                 with gr.Row(elem_classes="desktop-row"):
@@ -1479,18 +1716,64 @@ def build_app() -> gr.Blocks:
                         )
                     with gr.Column(scale=2, elem_classes="plot-panel"):
                         latest_plot = gr.Plot(show_label=False, elem_classes="latest-plot")
-                gr.Markdown("## Interessante Zurufe", elem_classes="embed-exclude")
+                with gr.Column(elem_classes="latest-examples"):
+                    gr.Markdown("## Interessante Zurufe")
+                    gr.Markdown(
+                        "Automatisch ausgewählt: ungefähr 80 % negativ und 20 % positiv "
+                        "eingeordnete, möglichst unterschiedliche Zurufe. Ironie oder fehlender "
+                        "Kontext können übersehen werden.",
+                        elem_classes="dashboard-subtitle",
+                    )
+                    latest_callouts = gr.Markdown(elem_classes="callout-list")
+                    load_more_callouts = gr.Button("Mehr Zwischenrufe laden")
+
+            with gr.Tab("Wer ruft dazwischen?"):
+                interruptor_summary = gr.Markdown(elem_classes="people-summary")
+                with gr.Row(elem_classes=["desktop-row", "people-row"]):
+                    with gr.Column(scale=1, elem_classes=["control-panel", "people-controls"]):
+                        gr.Markdown("### Zeitraum", elem_classes=["control-section", "option-range"])
+                        interruptor_period = gr.Dropdown(
+                            PERIOD_CHOICES, value=DEFAULT_PERIOD, show_label=False,
+                            allow_custom_value=False, filterable=False,
+                            elem_classes="option-period",
+                        )
+                        interruptor_custom_dates = gr.Checkbox(
+                            value=False, label="Benutzerdefiniertes Start- und Enddatum",
+                            elem_classes="option-dates",
+                        )
+                        with gr.Row(visible=False, elem_classes=["year-input-row", "option-dates"]) as interruptor_dates:
+                            interruptor_start = gr.Textbox(
+                                value=str(DATA.min_date.date()), label="Startdatum",
+                                info="JJJJ-MM-TT", min_width=0,
+                            )
+                            interruptor_end = gr.Textbox(
+                                value=str(DATA.max_date.date()), label="Enddatum",
+                                info="JJJJ-MM-TT", min_width=0,
+                            )
+                        gr.Markdown("### Person", elem_classes=["control-section", "option-person"])
+                        interruptor_person = gr.Dropdown(
+                            choices=[], value=None, show_label=False,
+                            info="Steuert die Auswahl der Zwischenrufe.",
+                            elem_classes="option-person",
+                        )
+                        refresh_interruptors = gr.Button(
+                            "Auswertung aktualisieren", variant="primary",
+                            elem_classes="embed-refresh",
+                        )
+                    with gr.Column(scale=2, elem_classes=["plot-panel", "people-ranking"]):
+                        interruptor_ranking = gr.Plot(show_label=False)
+                    with gr.Column(scale=1, min_width=0, elem_classes="people-examples"):
+                        gr.Markdown("## Interessante Zwischenrufe")
+                        gr.Markdown(
+                            "Automatisch ausgewählt: konkretere Formulierungen und möglichst unterschiedliche Zurufe.",
+                            elem_classes="dashboard-subtitle",
+                        )
+                        interruptor_examples = gr.Markdown(elem_classes="callout-list")
                 gr.Markdown(
-                    "Automatisch ausgewählt: ungefähr 80 % negativ und 20 % positiv "
-                    "eingeordnete, möglichst unterschiedliche Zurufe. Ironie oder fehlender "
-                    "Kontext können übersehen werden.",
-                    elem_classes=["dashboard-subtitle", "embed-exclude"],
-                )
-                latest_callouts = gr.Markdown(
-                    elem_classes=["callout-list", "embed-exclude"]
-                )
-                load_more_callouts = gr.Button(
-                    "Mehr Zwischenrufe laden", elem_classes="embed-exclude"
+                    "**Hinweis:** Namen und Parteien werden automatisiert aus amtlichen "
+                    "Plenarprotokollen zugeordnet. Fehler sind möglich; maßgeblich ist das "
+                    "jeweils verlinkte Originalprotokoll.",
+                    elem_classes="source-notice",
                 )
 
         with gr.Accordion(
@@ -1531,6 +1814,14 @@ def build_app() -> gr.Blocks:
                          normalize_seats, normalize_sentences, selected_parties, show_values]
         latest_inputs = [latest_view, latest_callout_count]
         latest_outputs = [latest_summary, latest_plot, latest_callouts]
+        interruptor_inputs = [
+            interruptor_custom_dates, interruptor_period,
+            interruptor_start, interruptor_end, interruptor_person,
+        ]
+        interruptor_outputs = [
+            interruptor_summary, interruptor_ranking, interruptor_person,
+            interruptor_examples,
+        ]
         info_button.click(
             lambda is_open: (gr.update(visible=not is_open), not is_open),
             inputs=info_open,
@@ -1560,6 +1851,20 @@ def build_app() -> gr.Blocks:
             inputs=latest_callout_count,
             outputs=[latest_callout_count, latest_callouts],
         )
+        refresh_interruptors.click(
+            render_interruptors,
+            inputs=interruptor_inputs,
+            outputs=interruptor_outputs,
+        )
+        interruptor_custom_dates.input(
+            interruptor_date_controls,
+            inputs=interruptor_custom_dates,
+            outputs=[interruptor_period, interruptor_dates],
+        ).then(render_interruptors, inputs=interruptor_inputs, outputs=interruptor_outputs)
+        for control in [interruptor_period, interruptor_start, interruptor_end, interruptor_person]:
+            control.input(
+                render_interruptors, inputs=interruptor_inputs, outputs=interruptor_outputs,
+            )
         refresh_year.click(render_year_plot, inputs=year_inputs, outputs=year_plot)
         refresh_detail.click(
             render_detail_plot, inputs=detail_inputs,
@@ -1584,8 +1889,17 @@ def build_app() -> gr.Blocks:
             inputs=latest_callout_count,
             outputs=[latest_view, latest_summary, latest_plot, latest_callouts],
         )
+        dashboard.load(
+            load_interruptor_embed,
+            inputs=interruptor_inputs,
+            outputs=[
+                interruptor_custom_dates, interruptor_period, interruptor_dates,
+                interruptor_start, interruptor_end, *interruptor_outputs,
+            ],
+        )
 
-        year_plot_type.change(
+        # .input, not .change: loading an embed must not reset its normalization.
+        year_plot_type.input(
             update_year_normalization,
             inputs=year_plot_type,
             outputs=year_normalize_seats,
