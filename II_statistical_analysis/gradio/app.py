@@ -1741,7 +1741,8 @@ html:not(.embed-mode) .people-row > .people-examples {{
   .plot-panel .plot-container {{min-height: 420px !important;}}
   .latest-plot .plot-container {{min-height: 400px !important;}}
   .heatmap-plot {{max-width: 100% !important; width: 100% !important;}}
-  .heatmap-plot .plot-container {{min-width: {HEATMAP_WIDTH_PX}px !important; min-height: 0 !important;}}
+  .heatmap-plot .plot-container {{min-height: 0 !important;}}
+  html:not(.embed-mode) .heatmap-plot .plot-container {{min-width: {HEATMAP_WIDTH_PX}px !important;}}
   .title-row {{flex-wrap: nowrap !important;}}
   .dashboard-title {{min-width: 0 !important;}}
   .dashboard-title h1 {{font-size: 1.65rem !important;}}
