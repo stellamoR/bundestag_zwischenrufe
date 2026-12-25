@@ -56,5 +56,16 @@ class OfficialHeadingTests(unittest.TestCase):
         self.assertEqual([header.name for header in headers], ["Jürgen Rüttgers"])
 
 
+class PresidencyHeadingTests(unittest.TestCase):
+    def test_senior_presiding_officers_require_a_speaker_heading(self):
+        resolver = PARSER["MemberResolver"]([], {})
+        for title in ("Alterspräsident", "Alterspräsidentin"):
+            with self.subTest(title=title):
+                name = f"{title} Dr. Beispiel"
+                text = f"\n{name}\nFortsetzung der Rede.\n{name}: Guten Tag."
+                headers = PARSER["find_speech_headers"](text, resolver, [])
+                self.assertEqual([(header.name, header.party) for header in headers], [(name, None)])
+
+
 if __name__ == "__main__":
     unittest.main()

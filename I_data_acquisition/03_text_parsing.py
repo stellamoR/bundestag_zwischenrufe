@@ -99,7 +99,10 @@ SPEECH_END_PATTERN = re.compile(r"(\nAnlage)")
 # The chair's own turn used to be discarded together with everything up to the
 # next speaker, which dropped every interruption made while the chair spoke.
 # It is now a speech of its own whose speaker has no party (PRESIDENCY_PARTY).
-PRESIDENCY_HEADER_PATTERN = re.compile(r"\n(?P<name>(?:Vizepräs|Präsid)[^\n]{0,99}?):", flags=re.UNICODE)
+PRESIDENCY_HEADER_PATTERN = re.compile(
+    r"\n(?P<name>(?:Vizepräs|Präsid|Alterspräsident(?:in)?\b)[^\n]{0,99}?):",
+    flags=re.UNICODE,
+)
 PRESIDENCY_PARTY = None
 
 
