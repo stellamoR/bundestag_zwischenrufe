@@ -1130,35 +1130,41 @@ def relation_trend_figure(
     if not total:
         return empty_figure("Für diese Auswahl liegen keine Zwischenrufe vor."), 0
 
-    values, unit, value_format = counts.astype(float), "Zwischenrufe", ",.0f"
+    values, unit = counts.astype(float), "Zwischenrufe"
+    hover = "<b>%{y:,.0f}</b> Zwischenrufe"
     if metric == TREND_SHARE:
         # Unselected parties stay in the denominator, so shares need not add up to 100 %.
         values = counts.div(totals.where(totals.gt(0)), axis="index") * 100
         relation = "von" if from_focus else "bei Reden von"
-        unit, value_format = f"Anteil an allen Zwischenrufen {relation} {TREND_PARTY_PHRASES[focus][1]} (%)", ".1f"
+        unit = f"Anteil an allen Zwischenrufen {relation} {TREND_PARTY_PHRASES[focus][1]} (%)"
+        hover = "<b>%{y:.1f} %</b> (%{customdata[0]} Zwischenrufe)"
     elif metric == TREND_PER_SENTENCES:
         values = counts / sentences.where(sentences.gt(0)) * 1_000
-        unit, value_format = "Zwischenrufe je 1.000 gesprochene Sätze", ",.1f"
+        unit = "Zwischenrufe je 1.000 gesprochene Sätze"
+        hover = "<b>%{y:,.1f}</b> (%{customdata[0]} Zwischenrufe, %{customdata[1]} Sätze)"
 
-    labels = [
-        f"{first:%d.%m.%Y}" if first == last else f"{first:%d.%m.}–{last:%d.%m.%Y}"
-        if first.year == last.year else f"{first:%d.%m.%Y}–{last:%d.%m.%Y}"
-        for first, last in zip(spans["min"], spans["max"])
-    ]
-    # Sitting weeks are irregular, so bars use equally spaced slots instead of dates.
     is_bar = chart == TREND_BARS
-    x = list(range(len(spans))) if is_bar else spans["min"] + (spans["max"] - spans["min"]) / 2
+    if is_bar:
+        # Sitting weeks are irregular, so bars use equally spaced slots instead of dates.
+        x = [
+            f"{first:%d.%m.%y}" if aggregation == TREND_WEEK else
+            f"{first:%m/%Y}" if aggregation == TREND_MONTH else
+            f"Q{first.quarter} {first.year}" if aggregation == TREND_QUARTER else str(first.year)
+            for first in spans["min"]
+        ]
+    elif aggregation == TREND_WEEK:
+        # Noon of the first sitting day: the hover title names that day, and the
+        # sittings after a government change stay to the right of its line.
+        x = spans["min"] + pd.Timedelta(hours=12)
+    else:
+        x = spans["min"] + (spans["max"] - spans["min"]) / 2
     figure = go.Figure()
     for party in parties:
         name = f"{focus} → {party}" if from_focus else f"{party} → {focus}"
         style = {
             "x": x, "y": values[party], "name": name,
-            "customdata": np.column_stack([labels, counts[party], sentences[party]]),
-            "hovertemplate": (
-                f"<b>{name}</b><br>%{{customdata[0]}}<br>{unit}: %{{y:{value_format}}}<br>"
-                "%{customdata[1]} Zwischenrufe bei %{customdata[2]} gesprochenen Sätzen"
-                "<extra></extra>"
-            ),
+            "customdata": np.column_stack([counts[party], sentences[party]]),
+            "hovertemplate": f"{name}: {hover}<extra></extra>",
         }
         color = PARTY_COLORS[party]
         if is_bar:
@@ -1174,22 +1180,28 @@ def relation_trend_figure(
     finish_figure(figure, unit)
     figure.update_layout(
         title=f"{question}<br><sup>Zusammengefasst nach {aggregation}</sup>",
-        hovermode="closest", barmode="group", legend_title_text="",
+        # One vertical line shows all parties of the nearest sittings, also across long breaks.
+        hovermode="x unified", hoverdistance=-1, spikedistance=-1,
+        barmode="group", legend_title_text="",
         legend={"orientation": "h", "x": 0, "y": -0.1, "yanchor": "top"},
         margin={"l": 55, "r": 25, "t": 85, "b": 55},
     )
     if metric == TREND_SHARE:
         figure.update_yaxes(range=[0, 100], ticksuffix=" %")
+    figure.update_xaxes(
+        showspikes=True, spikemode="across", spikesnap="hovered data",
+        spikedash="dot", spikecolor="#5f6570", spikethickness=1,
+    )
     if is_bar:
-        step = -(-len(spans) // 12)
-        figure.update_xaxes(tickvals=x[::step], ticktext=[
-            f"{first:%d.%m.%y}" if aggregation == TREND_WEEK else
-            f"{first:%m/%Y}" if aggregation == TREND_MONTH else
-            f"Q{first.quarter} {first.year}" if aggregation == TREND_QUARTER else str(first.year)
-            for first in spans["min"].iloc[::step]
-        ])
+        figure.update_xaxes(type="category", nticks=12)
     else:
-        figure.update_xaxes(tickformat="%m/%Y" if (end - start).days < 1_500 else "%Y")
+        figure.update_xaxes(
+            tickformat="%m/%Y" if (end - start).days < 1_500 else "%Y",
+            hoverformat={
+                TREND_WEEK: "Sitzungswoche ab %d.%m.%Y", TREND_MONTH: "%m/%Y",
+                TREND_QUARTER: "Q%q %Y", TREND_YEAR: "%Y",
+            }[aggregation],
+        )
         if (end - start).days < 200:
             # Automatic ticks would repeat the same month in short ranges.
             figure.update_xaxes(dtick="M1")
