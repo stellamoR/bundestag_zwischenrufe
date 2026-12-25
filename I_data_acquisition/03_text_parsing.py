@@ -10,6 +10,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -71,13 +72,29 @@ APPLAUSE_PATTERN = re.compile(
     r"[-–—\s\(]Beifall[\s\S]*?[-–—\)]",
     flags=re.UNICODE,
 )
-OFFICIAL_SPEAKER_PATTERN = re.compile(
+OFFICIAL_SPEAKER_PREFIX = (
     r"\n"
     rf"{LEGACY_NAME_PATTERN}, "
     r"((?:Parl\. Staatssekretär|Staatssekretär|Bundeskanzler|Bundesminister))"
-    r"[\w ]{0,100}\n?[\w ]{0,100}?:",
-    flags=re.UNICODE,
 )
+LEGACY_OFFICIAL_SPEAKER_PATTERN = re.compile(
+    OFFICIAL_SPEAKER_PREFIX + r"[\w ]{0,100}\n?[\w ]{0,100}?:"
+)
+OFFICIAL_SPEAKER_PATTERN = re.compile(
+    OFFICIAL_SPEAKER_PREFIX + r"[\w ,]{0,100}\n?[\w ,]{0,100}?:"
+)
+REPORTED_OFFICIAL_SPEECH = re.compile(r",\s+hat dazu gesagt:$", re.IGNORECASE)
+OFFICIAL_HEADING_CORRECTIONS = {
+    ("1993-01-22", "Josef Borchert, Bundesminister für Ernährung, Landwirtschaft und Forsten:"): (
+        "Jochen Borchert", "CDU/CSU", "https://dserver.bundestag.de/btp/12/12135.pdf#page=3",
+    ),
+    ("1993-11-23", "Jürgen Borchert, Bundesminister für Ernährung, Landwirtschaft und Forsten:"): (
+        "Jochen Borchert", "CDU/CSU", "https://dserver.bundestag.de/btp/12/12191.pdf#page=77",
+    ),
+    ("1995-04-26", "Dr. Jürgen Rütters, Bundesminister für Bildung, Wissenschaft, Forschung und Technologie:"): (
+        "Jürgen Rüttgers", "CDU/CSU", "https://dserver.bundestag.de/btp/13/13033.pdf#page=88",
+    ),
+}
 SPEECH_END_PATTERN = re.compile(r"(\nAnlage)")
 # The chair's own turn used to be discarded together with everything up to the
 # next speaker, which dropped every interruption made while the chair spoke.
@@ -315,6 +332,7 @@ class SpeechHeader:
     end: int
     name: str
     party: str | None
+    verified_official: bool = False
 
 
 def protocol_period(path: Path) -> int | None:
@@ -350,10 +368,57 @@ def load_text(path: Path) -> str | None:
     return re.sub(alliance_pattern, "GRÜNE", text)
 
 
+def resolve_official_name(raw_name: str, resolver: MemberResolver) -> Resolution | None:
+    """Require a full printed name for newly recognized official headings."""
+    name = re.sub(r"^(?:(?:Prof\.|Dr\.)\s+)+", "", normalize(raw_name))
+    for matches in (
+        resolver.compact_names.get(ocr_spacing_key(name), set()),
+        resolver.accent_names.get(accent_spacing_key(name), set()),
+    ):
+        if matches:
+            return Resolution(next(iter(matches)), 0) if len(matches) == 1 else None
+    return None
+
+
+@lru_cache(maxsize=1)
+def official_speaker_roster() -> tuple[dict[str, str], ...]:
+    path = Path(__file__).with_name("official_speaker_roster.csv")
+    with path.open(encoding="utf-8", newline="") as source:
+        return tuple(csv.DictReader(source))
+
+
+def verify_new_official_heading(
+    match: re.Match[str], resolver: MemberResolver, sitting_date: str | None,
+) -> tuple[str, str | None, str | None, str]:
+    heading = normalize(match.group())
+    if REPORTED_OFFICIAL_SPEECH.search(heading):
+        return "false", None, None, "Reported speech rather than a speaker turn"
+    correction = OFFICIAL_HEADING_CORRECTIONS.get((sitting_date, heading))
+    if correction:
+        corrected_name, party, source = correction
+        return "accepted_correction", corrected_name, party, source
+    raw_name = normalize(match.group(1))
+    name = re.sub(r"^(?:(?:Prof\.|Dr\.)\s+)+", "", raw_name)
+    if sitting_date:
+        printed_role = heading.split(",", 1)[1].strip()
+        for official in official_speaker_roster():
+            if (
+                name.casefold() == official["name"].casefold()
+                and printed_role.startswith(official["role"] + " ")
+                and official["first_verified_sitting"] <= sitting_date <= official["last_verified_sitting"]
+            ):
+                return "accepted_official", official["name"], official["party"] or "<unknown>", official["source"]
+    resolution = resolve_official_name(raw_name, resolver)
+    if resolution:
+        return "accepted_roster", resolution.name, None, "Full name in the term roster"
+    return "review", None, None, "No unique verified identity for the printed heading"
+
+
 def find_speech_headers(
     text: str,
     resolver: MemberResolver,
     fallback_members: list[tuple[str, str, str]],
+    sitting_date: str | None = None,
 ) -> list[SpeechHeader]:
     headers: list[SpeechHeader] = []
     for match in SPEECH_SUFFIX_PATTERN.finditer(text):
@@ -367,11 +432,24 @@ def find_speech_headers(
                 SpeechHeader(field_start + resolution.start, match.end(), resolution.name, party)
             )
 
-    # Officials do not always belong to parliament, so retain the old fallback.
-    for match in OFFICIAL_SPEAKER_PATTERN.finditer(text):
+    legacy_matches = list(LEGACY_OFFICIAL_SPEAKER_PATTERN.finditer(text))
+    legacy_spans = {match.span() for match in legacy_matches}
+    new_matches = [
+        match for match in OFFICIAL_SPEAKER_PATTERN.finditer(text)
+        if match.span() not in legacy_spans
+    ]
+    for match in [*legacy_matches, *new_matches]:
         raw_name = match.group(1).replace("\n", " ").strip()
         field_start = match.start(1)
-        resolution = resolver.resolve(raw_name)
+        if match.span() in legacy_spans:
+            resolution = resolver.resolve(raw_name)
+        else:
+            _, name, official_party, _ = verify_new_official_heading(match, resolver, sitting_date)
+            if name is None:
+                continue
+            party = official_party or find_party_by_name(name, fallback_members)
+            headers.append(SpeechHeader(field_start, match.end(), name, party, verified_official=True))
+            continue
         name = resolution.name if resolution else raw_name
         party = find_party_by_name(name, fallback_members)
         headers.append(SpeechHeader(field_start, match.end(), name, party))
@@ -555,7 +633,7 @@ def parse_protocol(
         print(f"Processed protocol {source.name}. NO TEXT FOUND")
         return 0, 0, []
 
-    headers = find_speech_headers(text, resolver, members)
+    headers = find_speech_headers(text, resolver, members, source.stem[-10:])
     speeches: list[dict[str, Any]] = []
     missing_speakers: list[tuple[str, str, str]] = []
     concatenated = 0
@@ -573,7 +651,8 @@ def parse_protocol(
         }
         if party is not PRESIDENCY_PARTY and party not in PARTIES:
             missing_speakers.append((source.name, name, party))
-            continue
+            if not header.verified_official:
+                continue
 
         if speeches and speeches[-1]["speaker"] == speech["speaker"]:
             previous = speeches[-1]
