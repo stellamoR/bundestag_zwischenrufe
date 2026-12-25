@@ -763,35 +763,69 @@ def representative_interruptions(frame: pd.DataFrame, person: str, limit: int = 
     return "\n\n".join(entries)
 
 
-def interruptor_date_controls(custom_dates: bool):
-    return gr.update(visible=not custom_dates), gr.update(visible=custom_dates)
+def date_range_presets() -> dict[str, tuple[str, str]]:
+    """Return the year presets of the first tab as exact dates."""
+    first, last = DATA.min_date.date(), DATA.max_date.date()
+    presets = {
+        ALL_YEAR_RANGE: (str(first), str(last)),
+        LAST_TEN_YEARS: (f"{YEAR_RANGE_PRESETS[LAST_TEN_YEARS][0]}-01-01", str(last)),
+    }
+    for label in YEAR_RANGE_PRESETS:
+        period = label.split(".")[0]
+        if period in DATA.periods:
+            configured = DATA.periods[period]
+            # The current Bundestag is configured with its expected end.
+            presets[label] = (configured["start_date"], min(configured["end_date"], str(last)))
+    return presets
+
+
+DATE_RANGE_PRESETS = date_range_presets()
+
+
+def period_preset(period: str) -> str:
+    """Return the preset for a Bundestag number, "all" or "last10"."""
+    named = {"all": ALL_YEAR_RANGE, "last10": LAST_TEN_YEARS}
+    return named.get(period) or next(
+        (label for label in DATE_RANGE_PRESETS if label.startswith(f"{period}. ")),
+        period_preset(DEFAULT_PERIOD) if period != DEFAULT_PERIOD else ALL_YEAR_RANGE,
+    )
+
+
+DEFAULT_DATE_PRESET = period_preset(DEFAULT_PERIOD)
+
+
+def apply_date_preset(preset: str, start: str, end: str) -> tuple[str, str]:
+    return DATE_RANGE_PRESETS.get(preset, (start, end))
+
+
+def matching_date_preset(start: str, end: str) -> str:
+    return next(
+        (label for label, dates in DATE_RANGE_PRESETS.items() if dates == (start, end)),
+        CUSTOM_YEAR_RANGE,
+    )
 
 
 def load_interruptor_embed(
-    custom_dates: bool, period: str, start: str, end: str,
-    person: str | None, request: gr.Request,
+    start: str, end: str, person: str | None, request: gr.Request,
 ):
     query = request.query_params
     if query.get("embed") == "1" and query.get("view") == "people":
-        requested_period = str(query.get("period", period))
-        period = requested_period if requested_period in DATA.periods else DEFAULT_PERIOD
-        custom_dates = any(key in query for key in ("start", "end", "start_date", "end_date"))
-        start = query.get("start") or query.get("start_date") or start
-        end = query.get("end") or query.get("end_date") or end
+        if any(key in query for key in ("start", "end", "start_date", "end_date")):
+            start = query.get("start") or query.get("start_date") or str(DATA.min_date.date())
+            end = query.get("end") or query.get("end_date") or str(DATA.max_date.date())
+        else:
+            start, end = DATE_RANGE_PRESETS[period_preset(query.get("period", DEFAULT_PERIOD))]
         person = query.get("person") or person
-    _, date_row = interruptor_date_controls(custom_dates)
     return (
-        custom_dates, gr.update(value=period, visible=not custom_dates),
-        date_row, start, end,
-        *render_interruptors(custom_dates, period, start, end, person),
+        matching_date_preset(start, end), start, end,
+        *render_interruptors(start, end, person),
     )
 
 
 def render_interruptors(
-    custom_dates: bool, period: str, start_value: str, end_value: str,
-    selected_person: str | None,
+    start_value: str, end_value: str, selected_person: str | None,
 ) -> tuple[str, go.Figure, dict, str]:
-    start, end = selected_range(not custom_dates, period, start_value, end_value)
+    start, end = parse_date_range(start_value, end_value)
     frame = DATA.interruptions.loc[DATA.interruptions["date"].between(start, end)].copy()
     named = frame.loc[
         frame["comment_name"].notna()
@@ -2018,22 +2052,19 @@ def build_app() -> gr.Blocks:
                 with gr.Row(elem_classes=["desktop-row", "people-row"]):
                     with gr.Column(scale=1, elem_classes=["control-panel", "people-controls"]):
                         gr.Markdown("### Zeitraum", elem_classes=["control-section", "option-range"])
-                        interruptor_period = gr.Dropdown(
-                            PERIOD_CHOICES, value=DEFAULT_PERIOD, show_label=False,
+                        interruptor_preset = gr.Dropdown(
+                            choices=[CUSTOM_YEAR_RANGE, *DATE_RANGE_PRESETS],
+                            value=DEFAULT_DATE_PRESET, show_label=False,
                             allow_custom_value=False, filterable=False,
                             elem_classes="option-period",
                         )
-                        interruptor_custom_dates = gr.Checkbox(
-                            value=False, label="Benutzerdefiniertes Start- und Enddatum",
-                            elem_classes="option-dates",
-                        )
-                        with gr.Row(visible=False, elem_classes=["year-input-row", "option-dates"]) as interruptor_dates:
+                        with gr.Row(elem_classes=["year-input-row", "option-dates"]):
                             interruptor_start = gr.Textbox(
-                                value=str(DATA.min_date.date()), label="Startdatum",
+                                value=DATE_RANGE_PRESETS[DEFAULT_DATE_PRESET][0], label="Startdatum",
                                 info="JJJJ-MM-TT", min_width=0,
                             )
                             interruptor_end = gr.Textbox(
-                                value=str(DATA.max_date.date()), label="Enddatum",
+                                value=DATE_RANGE_PRESETS[DEFAULT_DATE_PRESET][1], label="Enddatum",
                                 info="JJJJ-MM-TT", min_width=0,
                             )
                         gr.Markdown("### Person", elem_classes=["control-section", "option-person"])
@@ -2144,10 +2175,7 @@ def build_app() -> gr.Blocks:
                          detail_color_max, *trend_inputs]
         latest_inputs = [latest_view, latest_callout_count]
         latest_outputs = [latest_summary, latest_plot, latest_callouts]
-        interruptor_inputs = [
-            interruptor_custom_dates, interruptor_period,
-            interruptor_start, interruptor_end, interruptor_person,
-        ]
+        interruptor_inputs = [interruptor_start, interruptor_end, interruptor_person]
         interruptor_outputs = [
             interruptor_summary, interruptor_ranking, interruptor_person,
             interruptor_examples,
@@ -2186,15 +2214,22 @@ def build_app() -> gr.Blocks:
             inputs=interruptor_inputs,
             outputs=interruptor_outputs,
         )
-        interruptor_custom_dates.input(
-            interruptor_date_controls,
-            inputs=interruptor_custom_dates,
-            outputs=[interruptor_period, interruptor_dates],
+        interruptor_preset.input(
+            apply_date_preset,
+            inputs=[interruptor_preset, interruptor_start, interruptor_end],
+            outputs=[interruptor_start, interruptor_end],
         ).then(render_interruptors, inputs=interruptor_inputs, outputs=interruptor_outputs)
-        for control in [interruptor_period, interruptor_start, interruptor_end, interruptor_person]:
-            control.input(
-                render_interruptors, inputs=interruptor_inputs, outputs=interruptor_outputs,
-            )
+        # Typed dates are applied once complete, not on every keystroke.
+        gr.on(
+            [event for box in (interruptor_start, interruptor_end)
+             for event in (box.submit, box.blur)],
+            matching_date_preset,
+            inputs=[interruptor_start, interruptor_end],
+            outputs=interruptor_preset,
+        ).then(render_interruptors, inputs=interruptor_inputs, outputs=interruptor_outputs)
+        interruptor_person.input(
+            render_interruptors, inputs=interruptor_inputs, outputs=interruptor_outputs,
+        )
         refresh_year.click(render_year_plot, inputs=year_inputs, outputs=year_plot)
         refresh_detail.click(
             render_detail_plot, inputs=detail_inputs,
@@ -2223,8 +2258,7 @@ def build_app() -> gr.Blocks:
             load_interruptor_embed,
             inputs=interruptor_inputs,
             outputs=[
-                interruptor_custom_dates, interruptor_period, interruptor_dates,
-                interruptor_start, interruptor_end, *interruptor_outputs,
+                interruptor_preset, interruptor_start, interruptor_end, *interruptor_outputs,
             ],
         )
 
