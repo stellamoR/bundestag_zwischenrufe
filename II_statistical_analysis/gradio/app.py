@@ -1029,9 +1029,11 @@ GOVERNMENT_CHANGES = government_changes()
 def relation_trend_data(
     from_focus: bool, focus: str, parties: list[str], aggregation: str,
     start: pd.Timestamp, end: pd.Timestamp,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Series]:
     """Return sitting buckets with interruptions and spoken sentences per compared party.
 
+    The last value counts all interruptions by (or of) the focus party, including
+    those that involve parties not selected for comparison or no party at all.
     Sentences come from all speeches, including those without any interruption.
     """
     speeches = DATA.speeches.loc[DATA.speeches["date"].between(start, end)]
@@ -1055,9 +1057,9 @@ def relation_trend_data(
     focus_column, other_column = "comment_party", "interrupted_speaker_party"
     if not from_focus:
         focus_column, other_column = other_column, focus_column
-    selected = interruptions.loc[
-        interruptions[focus_column].eq(focus) & interruptions[other_column].isin(parties)
-    ]
+    focused = interruptions.loc[interruptions[focus_column].eq(focus)]
+    totals = focused.groupby(focused["date"].map(position)).size().reindex(spans.index, fill_value=0)
+    selected = focused.loc[focused[other_column].isin(parties)]
     counts = (
         pd.crosstab(selected["date"].map(position), selected[other_column])
         .reindex(index=spans.index, columns=parties, fill_value=0)
@@ -1071,7 +1073,7 @@ def relation_trend_data(
     sentences = pd.DataFrame({
         party: spoken[party if from_focus else focus] for party in parties
     })
-    return spans, counts, sentences
+    return spans, counts, sentences, totals
 
 
 def relation_trend_figure(
@@ -1088,7 +1090,7 @@ def relation_trend_figure(
             "Raten mit unterschiedlichen Redeanteilen lassen sich nicht stapeln.<br>"
             "Bitte gruppierte Balken oder eine andere Normalisierung wählen."
         ), 0
-    spans, counts, sentences = relation_trend_data(
+    spans, counts, sentences, totals = relation_trend_data(
         from_focus, focus, parties, aggregation, start, end)
     total = int(counts.to_numpy().sum())
     if not total:
@@ -1096,9 +1098,10 @@ def relation_trend_figure(
 
     values, unit, value_format = counts.astype(float), "Zwischenrufe", ",.0f"
     if metric == TREND_SHARE:
-        totals = counts.sum(axis=1)
+        # Unselected parties stay in the denominator, so shares need not add up to 100 %.
         values = counts.div(totals.where(totals.gt(0)), axis="index") * 100
-        unit, value_format = "Anteil unter den gewählten Parteien (%)", ".1f"
+        relation = "von" if from_focus else "bei Reden von"
+        unit, value_format = f"Anteil an allen Zwischenrufen {relation} {TREND_PARTY_PHRASES[focus][1]} (%)", ".1f"
     elif metric == TREND_PER_SENTENCES:
         values = counts / sentences.where(sentences.gt(0)) * 1_000
         unit, value_format = "Zwischenrufe je 1.000 gesprochene Sätze", ",.1f"
