@@ -279,11 +279,19 @@ def mark_custom_year_range(_start: int, _end: int):
     return gr.update(value=CUSTOM_YEAR_RANGE)
 
 
-def update_year_seat_toggle(plot_type: str):
+def update_year_normalization(plot_type: str, enabled: bool = False):
+    if plot_type == INTERRUPTIONS_TOTAL:
+        return gr.update(
+            visible=True, value=enabled,
+            label="Nach gesprochenen Sätzen normalisieren",
+            info="Zwischenrufe je 1.000 insgesamt gesprochene Sätze im jeweiligen Jahr.",
+        )
     supported = plot_type in SEAT_NORMALIZABLE_YEAR_PLOTS
-    if supported:
-        return gr.update(visible=True)
-    return gr.update(visible=False, value=False)
+    return gr.update(
+        visible=supported, value=enabled if supported else False,
+        label="Nach Sitzen der jeweiligen Partei normalisieren",
+        info="Gleicht unterschiedlich große Fraktionen aus.",
+    )
 
 
 def interruptions_per_party_year(
@@ -304,8 +312,9 @@ def interruptions_per_party_year(
 
 
 def render_year_plot(
-    plot_type: str, start_year: int, end_year: int, normalize_seats: bool,
+    plot_type: str, start_year: int, end_year: int, normalize: bool,
 ) -> go.Figure:
+    normalize_seats = normalize and plot_type in SEAT_NORMALIZABLE_YEAR_PLOTS
     start_year, end_year = int(start_year), int(end_year)
     if start_year > end_year:
         return empty_figure("Das Startjahr muss vor dem Endjahr liegen.")
@@ -338,6 +347,18 @@ def render_year_plot(
         )
         return finish_party_year_figure(figure, unit, start_year, end_year)
     if plot_type == INTERRUPTIONS_TOTAL:
+        if normalize:
+            sentences = (DATA.speeches.loc[DATA.speeches["year"].between(start_year, end_year)]
+                         .groupby("year")["speech_len_sents"].sum())
+            counts = DATA.interruptions.groupby("year").size()
+            counts = counts.reindex(sentences.index, fill_value=0)
+            unit = "Zwischenrufe je 1.000 gesprochene Sätze"
+            rates = counts.div(sentences.where(sentences.gt(0))).mul(1000)
+            figure = px.line(
+                rates.rename("rate").reset_index(), x="year", y="rate", markers=True,
+                title=f"{unit} pro Jahr", labels={"year": "Jahr", "rate": unit},
+            )
+            return finish_figure(figure, unit)
         frame = (DATA.interruptions.loc[DATA.interruptions["year"].between(start_year, end_year)]
                  .groupby("year").size().rename("interruptions").reset_index())
         figure = px.line(frame, x="year", y="interruptions", markers=True,
@@ -1086,14 +1107,14 @@ def query_int(query, name: str, default: int, minimum: int, maximum: int) -> int
 
 
 def load_year_embed(
-    start_value: int, end_value: int, normalize_seats: bool, request: gr.Request,
-) -> tuple[str, str, int, int, bool, go.Figure]:
+    start_value: int, end_value: int, normalize: bool, request: gr.Request,
+) -> tuple[str, str, int, int, dict, go.Figure]:
     plot_type = requested_plot_type(request, YEAR_PLOT_QUERY_VALUES, INTERRUPTIONS_BY_PARTY)
     query = request.query_params
     if query.get("embed") == "1":
         start_value = query_int(query, "start_year", MIN_YEAR, MIN_YEAR, MAX_YEAR)
         end_value = query_int(query, "end_year", MAX_YEAR, MIN_YEAR, MAX_YEAR)
-        normalize_seats = query_bool(query, "normalize", False)
+        normalize = query_bool(query, "normalize", False)
     if start_value > end_value:
         start_value, end_value = end_value, start_value
     preset = next(
@@ -1101,8 +1122,8 @@ def load_year_embed(
          if years == (start_value, end_value)),
         CUSTOM_YEAR_RANGE,
     )
-    plot = render_year_plot(plot_type, start_value, end_value, normalize_seats)
-    return plot_type, preset, start_value, end_value, normalize_seats, plot
+    plot = render_year_plot(plot_type, start_value, end_value, normalize)
+    return plot_type, preset, start_value, end_value, update_year_normalization(plot_type, normalize), plot
 
 
 def load_detail_embed(
@@ -1565,7 +1586,7 @@ def build_app() -> gr.Blocks:
         )
 
         year_plot_type.change(
-            update_year_seat_toggle,
+            update_year_normalization,
             inputs=year_plot_type,
             outputs=year_normalize_seats,
         ).then(
