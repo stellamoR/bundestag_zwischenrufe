@@ -38,6 +38,7 @@ COALITION_PARTY_ORDER = [
 ]
 PLOT_TEMPLATE = "plotly_white"
 HEATMAP = "Beziehungen zwischen Parteien"
+RELATION_TREND = "Beziehungen im Zeitverlauf"
 # The preferred grid size determines the figure height. Plotly keeps the cells
 # square while autosizing the width to narrow embeds.
 HEATMAP_GRID_PX = 470
@@ -925,7 +926,8 @@ def coalition_cards(
 
 def interruption_matrix(frame: pd.DataFrame, normalize_seats: bool,
                         normalize_sentences: bool,
-                        selected_parties: list[str], show_values: bool) -> go.Figure:
+                        selected_parties: list[str], show_values: bool,
+                        color_max: float | None = None) -> go.Figure:
     if normalize_seats:
         matrix = frame.pivot_table(index="comment_party", columns="interrupted_speaker_party",
                                    values="seat_weight", aggfunc="sum")
@@ -965,6 +967,12 @@ def interruption_matrix(frame: pd.DataFrame, normalize_seats: bool,
         coloraxis_colorbar={"x": 1, "xanchor": "left", "xpad": 14, "thickness": 18,
                             "title": {"side": "right"}},
     )
+    if color_max:
+        # A fixed scale makes the colors of separate heatmaps comparable. These are
+        # shown side by side, so drop the title and fit the grid to a narrow embed.
+        figure.update_coloraxes(cmin=0, cmax=color_max)
+        figure.update_layout(
+            title=None, height=360, margin={"l": 85, "r": 70, "t": 85, "b": 15})
     # Keep square cells, but center the resulting domain when the responsive
     # embed is narrower than the figure's preferred width.
     figure.update_xaxes(side="top", constrain="domain", constraintoward="center")
@@ -973,10 +981,220 @@ def interruption_matrix(frame: pd.DataFrame, normalize_seats: bool,
     return figure
 
 
+TREND_FROM_FOCUS = "Wen unterbricht die Fokuspartei?"
+TREND_TO_FOCUS = "Wer unterbricht die Fokuspartei?"
+TREND_WEEK, TREND_MONTH, TREND_QUARTER, TREND_YEAR = "Sitzungswoche", "Monat", "Quartal", "Jahr"
+TREND_FREQUENCIES = {TREND_WEEK: "W", TREND_MONTH: "M", TREND_QUARTER: "Q", TREND_YEAR: "Y"}
+TREND_AREA, TREND_BARS = "Gestapelte Flächen", "Gruppierte Balken"
+TREND_ABSOLUTE = "Absolut"
+TREND_SHARE = "Anteil"
+TREND_PER_SENTENCES = "Pro 1.000 gesprochene Sätze"
+TREND_PARTY_PHRASES = {
+    "CDU/CSU": ("ruft die CDU/CSU", "der CDU/CSU"), "SPD": ("ruft die SPD", "der SPD"),
+    "GRÜNE": ("rufen die Grünen", "den Grünen"), "FDP": ("ruft die FDP", "der FDP"),
+    "AfD": ("ruft die AfD", "der AfD"), "DIE LINKE": ("ruft Die Linke", "der Linken"),
+    "BSW": ("ruft das BSW", "dem BSW"), "fraktionslos": ("rufen Fraktionslose", "Fraktionslosen"),
+}
+# The defaults show how the FDP's interruptions shifted when its coalition broke.
+TREND_DEFAULTS = {
+    "direction": TREND_FROM_FOCUS, "focus": "FDP", "parties": ["CDU/CSU", "SPD", "GRÜNE"],
+    "aggregation": TREND_WEEK, "chart": TREND_AREA, "metric": TREND_ABSOLUTE,
+    "events": True, "start": "2024-01-01", "end": DATA.periods["20"]["end_date"],
+}
+
+
+def government_changes() -> list[tuple[pd.Timestamp, str]]:
+    """Return the first day and a label of each new party constellation in government."""
+    coalitions = sorted(
+        (coalition for period in DATA.periods.values()
+         for coalition in period.get("coalitions", [])),
+        key=lambda coalition: coalition["start_date"],
+    )
+    changes = []
+    for previous, current in zip(coalitions, coalitions[1:]):
+        if set(previous["parties"]) == set(current["parties"]):
+            continue
+        parties = sorted(current["parties"], key=COALITION_PARTY_ORDER.index)
+        date = pd.Timestamp(current["start_date"])
+        label = f"Regierung {'/'.join(parties)} ab {date:%d.%m.%Y}"
+        if current["start_date"] == "2024-11-07":
+            label = "Bruch der Ampelkoalition (06.11.2024)"
+        changes.append((date, label))
+    return changes
+
+
+GOVERNMENT_CHANGES = government_changes()
+
+
+def relation_trend_data(
+    from_focus: bool, focus: str, parties: list[str], aggregation: str,
+    start: pd.Timestamp, end: pd.Timestamp,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Return sitting buckets with interruptions and spoken sentences per compared party.
+
+    Sentences come from all speeches, including those without any interruption.
+    """
+    speeches = DATA.speeches.loc[DATA.speeches["date"].between(start, end)]
+    interruptions = DATA.interruptions.loc[DATA.interruptions["date"].between(start, end)]
+    dates = pd.Series(
+        pd.concat([speeches["date"], interruptions["date"]]).drop_duplicates().sort_values().to_numpy()
+    )
+    buckets = pd.DataFrame({
+        "date": dates,
+        "bucket": dates.dt.to_period(TREND_FREQUENCIES[aggregation]).dt.start_time,
+        "phase": 0,
+    })
+    if aggregation == TREND_WEEK:
+        # A government can change mid-week; do not mix sittings before and after.
+        change_dates = pd.DatetimeIndex([date for date, _label in GOVERNMENT_CHANGES])
+        buckets["phase"] = change_dates.searchsorted(dates, side="right")
+    buckets["position"] = buckets.groupby(["bucket", "phase"]).ngroup()
+    position = buckets.set_index("date")["position"]
+    spans = buckets.groupby("position")["date"].agg(["min", "max"])
+
+    focus_column, other_column = "comment_party", "interrupted_speaker_party"
+    if not from_focus:
+        focus_column, other_column = other_column, focus_column
+    selected = interruptions.loc[
+        interruptions[focus_column].eq(focus) & interruptions[other_column].isin(parties)
+    ]
+    counts = (
+        pd.crosstab(selected["date"].map(position), selected[other_column])
+        .reindex(index=spans.index, columns=parties, fill_value=0)
+    )
+    spoken = (
+        speeches.groupby([speeches["date"].map(position), "speaker_party"])["speech_len_sents"]
+        .sum().unstack(fill_value=0)
+        .reindex(index=spans.index, columns=PARTIES, fill_value=0).fillna(0)
+    )
+    # The rate always refers to the party holding the speech.
+    sentences = pd.DataFrame({
+        party: spoken[party if from_focus else focus] for party in parties
+    })
+    return spans, counts, sentences
+
+
+def relation_trend_figure(
+    direction: str, focus: str, parties: list[str], aggregation: str, chart: str,
+    metric: str, show_events: bool, start: pd.Timestamp, end: pd.Timestamp,
+) -> tuple[go.Figure, int]:
+    from_focus = direction == TREND_FROM_FOCUS
+    parties = [party for party in PARTIES if party in (parties or []) and party != focus]
+    if not parties:
+        return empty_figure("Bitte mindestens eine andere Partei zum Vergleich auswählen."), 0
+    if chart == TREND_AREA and metric == TREND_PER_SENTENCES and from_focus:
+        # These rates have different denominators, so their sum means nothing.
+        return empty_figure(
+            "Raten mit unterschiedlichen Redeanteilen lassen sich nicht stapeln.<br>"
+            "Bitte gruppierte Balken oder eine andere Normalisierung wählen."
+        ), 0
+    spans, counts, sentences = relation_trend_data(
+        from_focus, focus, parties, aggregation, start, end)
+    total = int(counts.to_numpy().sum())
+    if not total:
+        return empty_figure("Für diese Auswahl liegen keine Zwischenrufe vor."), 0
+
+    values, unit, value_format = counts.astype(float), "Zwischenrufe", ",.0f"
+    if metric == TREND_SHARE:
+        totals = counts.sum(axis=1)
+        values = counts.div(totals.where(totals.gt(0)), axis="index") * 100
+        unit, value_format = "Anteil unter den gewählten Parteien (%)", ".1f"
+    elif metric == TREND_PER_SENTENCES:
+        values = counts / sentences.where(sentences.gt(0)) * 1_000
+        unit, value_format = "Zwischenrufe je 1.000 gesprochene Sätze", ",.1f"
+
+    labels = [
+        f"{first:%d.%m.%Y}" if first == last else f"{first:%d.%m.}–{last:%d.%m.%Y}"
+        if first.year == last.year else f"{first:%d.%m.%Y}–{last:%d.%m.%Y}"
+        for first, last in zip(spans["min"], spans["max"])
+    ]
+    # Sitting weeks are irregular, so bars use equally spaced slots instead of dates.
+    is_bar = chart == TREND_BARS
+    x = list(range(len(spans))) if is_bar else spans["min"] + (spans["max"] - spans["min"]) / 2
+    figure = go.Figure()
+    for party in parties:
+        name = f"{focus} → {party}" if from_focus else f"{party} → {focus}"
+        style = {
+            "x": x, "y": values[party], "name": name,
+            "customdata": np.column_stack([labels, counts[party], sentences[party]]),
+            "hovertemplate": (
+                f"<b>{name}</b><br>%{{customdata[0]}}<br>{unit}: %{{y:{value_format}}}<br>"
+                "%{customdata[1]} Zwischenrufe bei %{customdata[2]} gesprochenen Sätzen"
+                "<extra></extra>"
+            ),
+        }
+        color = PARTY_COLORS[party]
+        if is_bar:
+            figure.add_trace(go.Bar(marker_color=color, **style))
+        else:
+            # A single sitting has no area to fill, so mark its values instead.
+            figure.add_trace(go.Scatter(
+                mode="lines" if len(spans) > 1 else "markers", stackgroup="parties",
+                line={"color": color, "width": 1}, **style))
+
+    subject, recipient = TREND_PARTY_PHRASES[focus]
+    question = f"Wem {subject} dazwischen?" if from_focus else f"Wer ruft {recipient} dazwischen?"
+    finish_figure(figure, unit)
+    figure.update_layout(
+        title=f"{question}<br><sup>Zusammengefasst nach {aggregation}</sup>",
+        hovermode="closest", barmode="group", legend_title_text="",
+        legend={"orientation": "h", "x": 0, "y": -0.1, "yanchor": "top"},
+        margin={"l": 55, "r": 25, "t": 85, "b": 55},
+    )
+    if metric == TREND_SHARE:
+        figure.update_yaxes(range=[0, 100], ticksuffix=" %")
+    if is_bar:
+        step = -(-len(spans) // 12)
+        figure.update_xaxes(tickvals=x[::step], ticktext=[
+            f"{first:%d.%m.%y}" if aggregation == TREND_WEEK else
+            f"{first:%m/%Y}" if aggregation == TREND_MONTH else
+            f"Q{first.quarter} {first.year}" if aggregation == TREND_QUARTER else str(first.year)
+            for first in spans["min"].iloc[::step]
+        ])
+    else:
+        figure.update_xaxes(tickformat="%m/%Y" if (end - start).days < 1_500 else "%Y")
+        if (end - start).days < 200:
+            # Automatic ticks would repeat the same month in short ranges.
+            figure.update_xaxes(dtick="M1")
+    if show_events:
+        for date, label in GOVERNMENT_CHANGES:
+            if not spans["min"].iloc[0] < date <= spans["max"].iloc[-1]:
+                continue
+            marker = date
+            if is_bar:
+                before = int(spans["max"].lt(date).sum())
+                # Between two slots, or through the slot that contains the change.
+                marker = before if spans["min"].iloc[before] < date else before - 0.5
+            figure.add_shape(
+                type="line", xref="x", yref="paper", x0=marker, x1=marker, y0=0, y1=1,
+                line={"color": "#5f6570", "width": 1.5, "dash": "dash"},
+            )
+            figure.add_annotation(
+                x=marker, xref="x", y=1, yref="paper", text=label, showarrow=False,
+                textangle=-90, xanchor="right", yanchor="top",
+                font={"size": 11, "color": "#5f6570"}, bgcolor="rgba(255,255,255,0.7)",
+            )
+    return figure, total
+
+
+def render_relation_trend(
+    direction: str, focus: str, parties: list[str], aggregation: str, chart: str,
+    metric: str, show_events: bool, start_value: str, end_value: str,
+) -> tuple[go.Figure, str, str]:
+    start, end = parse_date_range(start_value, end_value)
+    figure, total = relation_trend_figure(
+        direction, focus, parties, aggregation, chart, metric, show_events, start, end)
+    summary = f"**{start:%d.%m.%Y}–{end:%d.%m.%Y}** · **{total:,}** Zwischenrufe".replace(",", ".")
+    return figure, summary, coalition_cards(start, end, exclude_carryover=False)
+
+
 def render_detail_plot(plot_type: str, custom_dates: bool, period: str,
                        start_value: str, end_value: str, normalize_seats: bool,
                        normalize_sentences: bool, selected_parties: list[str],
-                       show_values: bool) -> tuple[go.Figure, str, str]:
+                       show_values: bool, color_max: float | None,
+                       *trend_values) -> tuple[go.Figure, str, str]:
+    if plot_type == RELATION_TREND:
+        return render_relation_trend(*trend_values)
     start, end = selected_range(not custom_dates, period, start_value, end_value)
     coalition_list = coalition_cards(start, end, exclude_carryover=not custom_dates)
     frame = DATA.interruptions.loc[DATA.interruptions["date"].between(start, end)].copy()
@@ -998,7 +1216,7 @@ def render_detail_plot(plot_type: str, custom_dates: bool, period: str,
               if plot_type == "Zwischenrufe nach Partei"
               else interruption_matrix(
                   frame, normalize_seats, normalize_sentences,
-                  selected_parties, show_values,
+                  selected_parties, show_values, color_max,
               ))
     summary = (
         f"**{start.date():%d.%m.%Y}–{end.date():%d.%m.%Y}** · "
@@ -1033,6 +1251,8 @@ def update_detail_controls(plot_type: str, custom_dates: bool):
         gr.update(visible=plot_type == HEATMAP),
         gr.update(visible=plot_type == HEATMAP),
         gr.update(elem_classes=["heatmap-plot"] if plot_type == HEATMAP else []),
+        gr.update(visible=plot_type != RELATION_TREND),
+        gr.update(visible=plot_type == RELATION_TREND),
     )
 
 
@@ -1123,7 +1343,9 @@ FORCE_LIGHT_MODE_JS = """
             timeline: ["period", "dates", "normalize"],
             relationships: ["values", "period", "dates", "parties", "normalize", "seats", "sentences"],
             people: ["period", "dates", "person"],
-        }[requestedView] || [];
+            trend: ["direction", "focus", "parties", "dates", "aggregation", "chart", "normalize", "events"],
+        }[url.searchParams.get("plot") === "relations-over-time" && requestedView === "relationships"
+            ? "trend" : requestedView] || [];
         const options = url.searchParams.get("options").toLowerCase().split(",")
             .map((option) => option.trim())
             .filter((option) => availableOptions.includes(option));
@@ -1149,6 +1371,8 @@ FORCE_LIGHT_MODE_JS = """
         document.documentElement.dataset.peoplePlot =
             ["word-cloud", "examples"].includes(plot) ? "examples" : "ranking";
     }
+
+    document.documentElement.classList.toggle("embed-compact", url.searchParams.has("color_max"));
 
     const showLatestExamples = requestedView === "current" && url.searchParams.get("examples") === "1";
     document.documentElement.classList.toggle("embed-latest-examples", showLatestExamples);
@@ -1258,6 +1482,15 @@ YEAR_PLOT_QUERY_VALUES = {
 DETAIL_PLOT_QUERY_VALUES = {
     "heatmap": HEATMAP,
     "interruptions-by-party": INTERRUPTIONS_BY_PARTY,
+    "relations-over-time": RELATION_TREND,
+}
+TREND_QUERY_VALUES = {
+    "direction": {"from": TREND_FROM_FOCUS, "to": TREND_TO_FOCUS},
+    "aggregation": {"week": TREND_WEEK, "month": TREND_MONTH,
+                    "quarter": TREND_QUARTER, "year": TREND_YEAR},
+    "chart": {"area": TREND_AREA, "bars": TREND_BARS},
+    "metric": {"absolute": TREND_ABSOLUTE, "share": TREND_SHARE,
+               "per-sentences": TREND_PER_SENTENCES},
 }
 LATEST_PLOT_QUERY_VALUES = {
     "daily": LATEST_DAILY_STACK,
@@ -1287,6 +1520,14 @@ def query_int(query, name: str, default: int, minimum: int, maximum: int) -> int
         return default
 
 
+def query_positive_float(query, name: str) -> float | None:
+    try:
+        value = float(query.get(name, ""))
+    except ValueError:
+        return None
+    return value if 0 < value < float("inf") else None
+
+
 def load_year_embed(
     start_value: int, end_value: int, normalize: bool, request: gr.Request,
 ) -> tuple[str, str, int, int, dict, go.Figure]:
@@ -1307,14 +1548,44 @@ def load_year_embed(
     return plot_type, preset, start_value, end_value, update_year_normalization(plot_type, normalize), plot
 
 
+def requested_parties(query, default: list[str]) -> list[str]:
+    if "parties" not in query:
+        return default
+    requested = [party.strip() for party in query["parties"].split(",")]
+    return [party for party in PARTIES if party in requested]
+
+
+def requested_trend_values(query) -> list:
+    """Read the trend controls from an embed URL, in the order of TREND_DEFAULTS."""
+    values = dict(TREND_DEFAULTS)
+    for name, choices in TREND_QUERY_VALUES.items():
+        values[name] = choices.get(query.get(name, ""), values[name])
+    if query.get("focus") in PARTIES:
+        values["focus"] = query["focus"]
+    values["parties"] = requested_parties(query, values["parties"])
+    values["events"] = query_bool(query, "events", values["events"])
+    values["start"] = query.get("start", values["start"])
+    values["end"] = query.get("end", values["end"])
+    return list(values.values())
+
+
 def load_detail_embed(
     custom_dates: bool, period_value: str, start_value: str, end_value: str,
     normalize_seats: bool, normalize_sentences: bool, parties: list[str],
-    show_values_value: bool, request: gr.Request,
-) -> tuple[str, bool, str, str, str, bool, bool, list[str], bool, go.Figure, str, str]:
+    show_values_value: bool, trend_direction: str, trend_focus: str,
+    trend_parties: list[str], trend_aggregation: str, trend_chart: str,
+    trend_metric: str, trend_events: bool, trend_start: str, trend_end: str,
+    request: gr.Request,
+) -> tuple:
+    trend_values = [
+        trend_direction, trend_focus, trend_parties, trend_aggregation, trend_chart,
+        trend_metric, trend_events, trend_start, trend_end,
+    ]
     plot_type = requested_plot_type(request, DETAIL_PLOT_QUERY_VALUES, HEATMAP)
     query = request.query_params
+    color_max = None
     if query.get("embed") == "1":
+        color_max = query_positive_float(query, "color_max")
         requested_period = str(query.get("period", period_value))
         period_value = requested_period if requested_period in DATA.periods else DEFAULT_PERIOD
         custom_dates = "start" in query or "end" in query
@@ -1323,21 +1594,20 @@ def load_detail_embed(
         normalize_seats = query_bool(query, "normalize_seats", False)
         normalize_sentences = query_bool(query, "normalize_sentences", False)
         show_values_value = query_bool(query, "show_values", False)
-        if "parties" in query:
-            requested_parties = [party.strip() for party in query["parties"].split(",")]
-            parties = [party for party in PARTIES if party in requested_parties]
-        else:
-            parties = default_parties(period_value)
+        parties = requested_parties(query, default_parties(period_value))
+        if plot_type == RELATION_TREND:
+            trend_values = requested_trend_values(query)
     plot, summary, coalitions = render_detail_plot(
         plot_type, custom_dates, period_value, start_value, end_value,
-        normalize_seats, normalize_sentences, parties, show_values_value,
+        normalize_seats, normalize_sentences, parties, show_values_value, color_max,
+        *trend_values,
     )
     return (
         plot_type, custom_dates, period_value,
         gr.update(value=start_value, visible=custom_dates),
         gr.update(value=end_value, visible=custom_dates),
-        normalize_seats, normalize_sentences, parties, show_values_value,
-        plot, summary, coalitions,
+        normalize_seats, normalize_sentences, parties, show_values_value, color_max,
+        *trend_values, plot, summary, coalitions,
     )
 
 
@@ -1440,6 +1710,11 @@ EMBED_ONLY_CSS = """
 .embed-limit-options:not(.embed-show-period) .option-period,
 .embed-limit-options:not(.embed-show-dates) .option-dates,
 .embed-limit-options:not(.embed-show-period):not(.embed-show-dates) .option-range,
+.embed-limit-options:not(.embed-show-direction) .option-direction,
+.embed-limit-options:not(.embed-show-focus) .option-focus,
+.embed-limit-options:not(.embed-show-aggregation) .option-aggregation,
+.embed-limit-options:not(.embed-show-chart) .option-chart,
+.embed-limit-options:not(.embed-show-events) .option-events,
 .embed-limit-options:not(.embed-show-parties) .option-parties,
 .embed-limit-options:not(.embed-show-person) .option-person,
 .embed-limit-options:not(.embed-show-normalize):not(.embed-show-seats) .option-seats,
@@ -1497,6 +1772,9 @@ EMBED_ONLY_CSS = """
 }
 .embed-mode .plot-panel .plot-container {
   min-height: 520px !important;
+}
+.embed-mode.embed-compact .plot-panel .plot-container {
+  min-height: 0 !important;
 }
 .embed-mode .heatmap-plot .plot-container {
   min-width: 0 !important;
@@ -1639,43 +1917,87 @@ def build_app() -> gr.Blocks:
                             elem_classes=["control-section", "embed-plot-type"],
                         )
                         detail_plot_type = gr.Dropdown(
-                            [HEATMAP, "Zwischenrufe nach Partei"],
+                            [HEATMAP, RELATION_TREND, "Zwischenrufe nach Partei"],
                             value=HEATMAP, show_label=False,
                             allow_custom_value=False, filterable=False,
                             elem_classes="embed-plot-type")
-                        show_values = gr.Checkbox(value=False, label="Werte in der Heatmap anzeigen",
-                                                  elem_classes="option-values")
-                        gr.Markdown("### Zeitraum", elem_classes=["control-section", "option-range"])
-                        period = gr.Dropdown(
-                            PERIOD_CHOICES, value=DEFAULT_PERIOD, show_label=False,
-                            allow_custom_value=False, filterable=False,
-                            elem_classes="option-period")
-                        custom_dates = gr.Checkbox(
-                            value=False, label="Benutzerdefiniertes Start- und Enddatum",
-                            elem_classes="option-dates")
-                        start_date = gr.Textbox(value=str(DATA.min_date.date()), label="Startdatum",
-                                                info="JJJJ-MM-TT", visible="hidden",
-                                                elem_classes="option-dates")
-                        end_date = gr.Textbox(value=str(DATA.max_date.date()), label="Enddatum",
-                                              info="JJJJ-MM-TT", visible="hidden",
-                                              elem_classes="option-dates")
-                        period_info = gr.Markdown(
-                            update_period_info(DEFAULT_PERIOD), visible=False)
-                        gr.Markdown("### Parteien", elem_classes=["control-section", "option-parties"])
-                        selected_parties = gr.Dropdown(
-                            choices=PARTIES,
-                            value=default_parties(DEFAULT_PERIOD),
-                            show_label=False,
-                            multiselect=True,
-                            filterable=False,
-                            info="Standard: Parteien mit Sitzen; fraktionslos abgewählt",
-                            elem_classes="option-parties",
-                        )
-                        gr.Markdown("### Normalisierung", elem_classes=["control-section", "option-normalize"])
-                        normalize_seats = gr.Checkbox(value=False, label="Nach Sitzen der unterbrechenden Partei normalisieren",
-                                                      elem_classes="option-seats")
-                        normalize_sentences = gr.Checkbox(value=False, label="Nach gesprochenen Sätzen der unterbrochenen Partei normalisieren",
-                                                          elem_classes="option-sentences")
+                        with gr.Column() as matrix_controls:
+                            show_values = gr.Checkbox(value=False, label="Werte in der Heatmap anzeigen",
+                                                      elem_classes="option-values")
+                            gr.Markdown("### Zeitraum", elem_classes=["control-section", "option-range"])
+                            period = gr.Dropdown(
+                                PERIOD_CHOICES, value=DEFAULT_PERIOD, show_label=False,
+                                allow_custom_value=False, filterable=False,
+                                elem_classes="option-period")
+                            custom_dates = gr.Checkbox(
+                                value=False, label="Benutzerdefiniertes Start- und Enddatum",
+                                elem_classes="option-dates")
+                            start_date = gr.Textbox(value=str(DATA.min_date.date()), label="Startdatum",
+                                                    info="JJJJ-MM-TT", visible="hidden",
+                                                    elem_classes="option-dates")
+                            end_date = gr.Textbox(value=str(DATA.max_date.date()), label="Enddatum",
+                                                  info="JJJJ-MM-TT", visible="hidden",
+                                                  elem_classes="option-dates")
+                            period_info = gr.Markdown(
+                                update_period_info(DEFAULT_PERIOD), visible=False)
+                            gr.Markdown("### Parteien", elem_classes=["control-section", "option-parties"])
+                            selected_parties = gr.Dropdown(
+                                choices=PARTIES,
+                                value=default_parties(DEFAULT_PERIOD),
+                                show_label=False,
+                                multiselect=True,
+                                filterable=False,
+                                info="Standard: Parteien mit Sitzen; fraktionslos abgewählt",
+                                elem_classes="option-parties",
+                            )
+                            gr.Markdown("### Normalisierung", elem_classes=["control-section", "option-normalize"])
+                            normalize_seats = gr.Checkbox(value=False, label="Nach Sitzen der unterbrechenden Partei normalisieren",
+                                                          elem_classes="option-seats")
+                            normalize_sentences = gr.Checkbox(value=False, label="Nach gesprochenen Sätzen der unterbrochenen Partei normalisieren",
+                                                              elem_classes="option-sentences")
+                        with gr.Column(visible=False) as trend_controls:
+                            gr.Markdown("### Blickrichtung", elem_classes=["control-section", "option-direction"])
+                            # A Radio is not rendered when an embed opens this initially hidden column.
+                            trend_direction = gr.Dropdown(
+                                [TREND_FROM_FOCUS, TREND_TO_FOCUS], value=TREND_DEFAULTS["direction"],
+                                show_label=False, allow_custom_value=False, filterable=False,
+                                elem_classes="option-direction")
+                            trend_focus = gr.Dropdown(
+                                PARTIES, value=TREND_DEFAULTS["focus"], label="Fokuspartei",
+                                allow_custom_value=False, filterable=False,
+                                elem_classes="option-focus")
+                            trend_parties = gr.Dropdown(
+                                PARTIES, value=TREND_DEFAULTS["parties"], label="Vergleichsparteien",
+                                info="Die Fokuspartei selbst wird nicht dargestellt.",
+                                multiselect=True, filterable=False, elem_classes="option-parties")
+                            gr.Markdown("### Zeitraum", elem_classes=["control-section", "option-dates"])
+                            with gr.Row(elem_classes=["year-input-row", "option-dates"]):
+                                trend_start = gr.Textbox(
+                                    value=TREND_DEFAULTS["start"], label="Startdatum",
+                                    info="JJJJ-MM-TT", min_width=0)
+                                trend_end = gr.Textbox(
+                                    value=TREND_DEFAULTS["end"], label="Enddatum",
+                                    info="JJJJ-MM-TT", min_width=0)
+                            trend_aggregation = gr.Dropdown(
+                                list(TREND_FREQUENCIES), value=TREND_DEFAULTS["aggregation"],
+                                label="Zusammenfassen nach",
+                                info="Sitzungswochen mit Regierungswechsel werden am Wechsel geteilt.",
+                                allow_custom_value=False, filterable=False,
+                                elem_classes="option-aggregation")
+                            trend_chart = gr.Dropdown(
+                                [TREND_AREA, TREND_BARS], value=TREND_DEFAULTS["chart"],
+                                label="Diagrammtyp", allow_custom_value=False, filterable=False,
+                                elem_classes="option-chart")
+                            trend_metric = gr.Dropdown(
+                                [TREND_ABSOLUTE, TREND_SHARE, TREND_PER_SENTENCES],
+                                value=TREND_DEFAULTS["metric"], label="Normalisierung",
+                                info="Gezählt werden alle Sätze der unterbrochenen Partei, "
+                                     "auch aus Reden ohne Zwischenrufe.",
+                                allow_custom_value=False, filterable=False,
+                                elem_classes="option-normalize")
+                            trend_events = gr.Checkbox(
+                                value=TREND_DEFAULTS["events"], label="Regierungswechsel markieren",
+                                elem_classes="option-events")
                         refresh_detail = gr.Button(
                             "Diagramm aktualisieren", variant="primary",
                             elem_classes="embed-refresh",
@@ -1810,8 +2132,13 @@ def build_app() -> gr.Blocks:
         gr.Markdown(SOURCE_NOTICE, elem_classes="source-notice")
 
         year_inputs = [year_plot_type, start_year, end_year, year_normalize_seats]
+        # Same order as TREND_DEFAULTS.
+        trend_inputs = [trend_direction, trend_focus, trend_parties, trend_aggregation,
+                        trend_chart, trend_metric, trend_events, trend_start, trend_end]
+        detail_color_max = gr.State(value=None)
         detail_inputs = [detail_plot_type, custom_dates, period, start_date, end_date,
-                         normalize_seats, normalize_sentences, selected_parties, show_values]
+                         normalize_seats, normalize_sentences, selected_parties, show_values,
+                         detail_color_max, *trend_inputs]
         latest_inputs = [latest_view, latest_callout_count]
         latest_outputs = [latest_summary, latest_plot, latest_callouts]
         interruptor_inputs = [
@@ -1879,10 +2206,10 @@ def build_app() -> gr.Blocks:
         dashboard.load(
             load_detail_embed,
             inputs=[custom_dates, period, start_date, end_date, normalize_seats,
-                    normalize_sentences, selected_parties, show_values],
+                    normalize_sentences, selected_parties, show_values, *trend_inputs],
             outputs=[detail_plot_type, custom_dates, period, start_date, end_date,
                      normalize_seats, normalize_sentences, selected_parties, show_values,
-                     detail_plot, detail_summary, detail_coalitions],
+                     detail_color_max, *trend_inputs, detail_plot, detail_summary, detail_coalitions],
         )
         dashboard.load(
             load_latest_embed,
@@ -1933,7 +2260,8 @@ def build_app() -> gr.Blocks:
             control.change(
                 update_detail_controls,
                 inputs=[detail_plot_type, custom_dates],
-                outputs=[period, period_info, custom_dates, start_date, end_date, normalize_sentences, show_values, detail_plot],
+                outputs=[period, period_info, custom_dates, start_date, end_date, normalize_sentences, show_values, detail_plot,
+                         matrix_controls, trend_controls],
             ).then(
                 render_detail_plot,
                 inputs=detail_inputs,
@@ -1961,6 +2289,14 @@ def build_app() -> gr.Blocks:
                 inputs=detail_inputs,
                 outputs=[detail_plot, detail_summary, detail_coalitions],
             )
+        # Typed dates are applied once complete, not on every keystroke.
+        gr.on(
+            [control.input for control in trend_inputs[:-2]]
+            + [event for box in (trend_start, trend_end) for event in (box.submit, box.blur)],
+            render_detail_plot,
+            inputs=detail_inputs,
+            outputs=[detail_plot, detail_summary, detail_coalitions],
+        )
     return dashboard
 
 
