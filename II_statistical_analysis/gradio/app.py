@@ -1451,6 +1451,9 @@ FORCE_LIGHT_MODE_JS = """
             "yaxis.tickfont.size": 11,
             "xaxis.automargin": true,
             "yaxis.automargin": true,
+            // Plotly can handle one touch tap as a double-click and reset the ranges.
+            "xaxis.fixedrange": true,
+            "yaxis.fixedrange": true,
         };
         if (heatmap) {
             const left = 91;
