@@ -1426,6 +1426,158 @@ FORCE_LIGHT_MODE_JS = """
     const showLatestExamples = requestedView === "current" && url.searchParams.get("examples") === "1";
     document.documentElement.classList.toggle("embed-latest-examples", showLatestExamples);
 
+    const narrowViewport = window.matchMedia("(max-width: 600px)");
+    const compactPair = url.searchParams.has("color_max");
+    // The blog also puts its two comparison heatmaps in narrow desktop columns.
+    const touchScreen = window.matchMedia("(any-pointer: coarse)");
+    const chartLayouts = new WeakMap();
+
+    const mobileChartLayout = (chart, width, original) => {
+        const heatmap = chart.data.some((trace) => trace.type === "heatmap");
+        const ranking = requestedView === "people";
+        const layout = {
+            dragmode: false,
+            autosize: false,
+            width,
+            height: ranking ? 600 : Math.min(width, 420),
+            "margin.r": 12,
+            "margin.t": 42,
+            "margin.b": 42,
+            "title.x": 0.02,
+            "title.font.size": 15,
+            "xaxis.tickfont.size": 11,
+            "yaxis.tickfont.size": 11,
+            "xaxis.automargin": true,
+            "yaxis.automargin": true,
+        };
+        if (heatmap) {
+            const left = 91;
+            const top = compactPair ? 81 : 105;
+            const bottom = 70;
+            return {
+                ...layout,
+                height: width - left - 12 + top + bottom,
+                "margin.l": left,
+                "margin.t": top,
+                "margin.b": bottom,
+                "margin.autoexpand": false,
+                "title.text": compactPair ? null : "Wer unterbricht wen?",
+                "xaxis.tickangle": 35,
+                "xaxis.title.standoff": 8,
+                "xaxis.domain": [0, 1],
+                "yaxis.domain": [0, 1],
+                "coloraxis.colorbar.orientation": "h",
+                "coloraxis.colorbar.x": 0.5,
+                "coloraxis.colorbar.xanchor": "center",
+                "coloraxis.colorbar.xpad": 0,
+                "coloraxis.colorbar.yref": "paper",
+                "coloraxis.colorbar.y": -0.035,
+                "coloraxis.colorbar.yanchor": "top",
+                "coloraxis.colorbar.len": 0.98,
+                "coloraxis.colorbar.thickness": 10,
+                "coloraxis.colorbar.nticks": 5,
+                "coloraxis.colorbar.tickfont.size": 10,
+                "coloraxis.colorbar.title.side": "bottom",
+                "coloraxis.colorbar.title.font.size": 11,
+            };
+        }
+        if (ranking) {
+            layout["title.text"] = "Aktivste Zwischenrufende";
+            layout["margin.l"] = 48;
+        } else {
+            const title = original.title?.text;
+            if (title?.startsWith("Zwischenrufe je 1.000 gesprochene Sätze")) {
+                layout["title.text"] = "Zwischenrufe je 1.000 Sätze pro Jahr";
+                layout["yaxis.title.text"] = "Je 1.000 gesprochene S?tze";
+            } else if (title?.startsWith("Zwischenrufe je Sitz nach Partei und Jahr")) {
+                layout["title.text"] = "Zwischenrufe je Sitz nach Partei";
+            } else if (title?.startsWith("Zwischenrufe pro Protokolltag")) {
+                layout["title.text"] = "Zwischenrufe pro Protokolltag";
+            }
+            if (original.yaxis?.title?.text?.startsWith("Anteil an allen Zwischenrufen")) {
+                layout["yaxis.title.text"] = "Anteil der Zwischenrufe (%)";
+            }
+            if (original.yaxis2) {
+                layout["margin.l"] = 65;
+                layout["xaxis.title.text"] = "";
+            }
+            if (requestedView === "relationships" && original.showlegend === false) {
+                layout["xaxis.tickangle"] = -25;
+            }
+            if (original.showlegend !== false &&
+                chart.data.filter((trace) => trace.showlegend !== false).length > 1) {
+                Object.assign(layout, {
+                    "legend.orientation": "h",
+                    "legend.xref": "container",
+                    "legend.x": 0.02,
+                    "legend.xanchor": "left",
+                    "legend.yref": "container",
+                    "legend.y": 0.01,
+                    "legend.yanchor": "bottom",
+                    "margin.b": requestedView === "relationships" ? 65 : 93,
+                    "legend.font.size": 11,
+                    "legend.title.text": "",
+                });
+            }
+        }
+        return layout;
+    };
+
+    let chartFrame;
+    const scheduleChartLayout = () => {
+        if (chartFrame !== undefined) return;
+        chartFrame = window.requestAnimationFrame(() => {
+            chartFrame = undefined;
+            const mobile = narrowViewport.matches && (!compactPair || touchScreen.matches);
+            document.documentElement.classList.toggle("embed-mobile-plots", mobile);
+            document.querySelectorAll(".plot-panel .js-plotly-plot").forEach((chart) => {
+                if (!chart.layout || !chart.data || !chart.on || !window.Plotly ||
+                    !chart.getClientRects().length) return;
+                let state = chartLayouts.get(chart);
+                if (!state) {
+                    state = {};
+                    chartLayouts.set(chart, state);
+                    chart.on("plotly_afterplot", scheduleChartLayout);
+                }
+                // Gradio replaces the layout when controls return a new figure.
+                if (state.layout !== chart.layout) {
+                    state.layout = chart.layout;
+                    state.original = structuredClone(chart.layout);
+                    state.mobile = false;
+                    state.width = null;
+                }
+                const width = Math.round(chart.getBoundingClientRect().width);
+                if (!width || (state.mobile === mobile && (!mobile || state.width === width))) return;
+                state.mobile = mobile;
+                state.width = width;
+                const layout = structuredClone(state.original);
+                if (mobile) {
+                    for (const [key, value] of Object.entries(mobileChartLayout(chart, width, state.original))) {
+                        const path = key.split(".");
+                        const name = path.pop();
+                        const target = path.reduce((object, part) => object[part] ??= {}, layout);
+                        target[name] = value;
+                    }
+                }
+                const previousScale = chart.layout.coloraxis?.colorbar?.orientation ?? "v";
+                const nextScale = layout.coloraxis?.colorbar?.orientation ?? "v";
+                if (previousScale !== nextScale) {
+                    // Plotly 3.0 leaves the previous orientation's SVG ticks behind.
+                    chart.querySelectorAll(".colorbar").forEach((scale) => scale.remove());
+                }
+                window.Plotly.react(chart, chart.data, layout);
+                state.layout = chart.layout;
+            });
+        });
+    };
+    new MutationObserver(scheduleChartLayout).observe(document.documentElement, {
+        childList: true, subtree: true,
+    });
+    narrowViewport.addEventListener("change", scheduleChartLayout);
+    touchScreen.addEventListener("change", scheduleChartLayout);
+    window.addEventListener("resize", scheduleChartLayout);
+    scheduleChartLayout();
+
     const notifyParent = (element) => {
         const height = Math.ceil(element.getBoundingClientRect().bottom + 2);
         window.parent.postMessage({type: "bundestag-embed-height", height}, "*");
@@ -1832,6 +1984,18 @@ EMBED_ONLY_CSS = """
 .embed-mode.embed-compact .plot-panel .plot-container {
   min-height: 0 !important;
 }
+.embed-mode.embed-mobile-plots .plot-panel .plot-container {
+  min-height: 0 !important;
+}
+.embed-mode.embed-mobile-plots .plot-panel .modebar-container {
+  display: none;
+}
+.embed-mode.embed-mobile-plots .plot-panel .main-svg,
+.embed-mode.embed-mobile-plots .plot-panel .draglayer,
+.embed-mode.embed-mobile-plots .plot-panel .drag {
+  touch-action: manipulation;
+}
+
 .embed-mode .heatmap-plot .plot-container {
   min-width: 0 !important;
 }
