@@ -1153,8 +1153,8 @@ def relation_trend_figure(
             for first in spans["min"]
         ]
     elif aggregation == TREND_WEEK:
-        # Noon of the first sitting day: the hover title names that day, and the
-        # sittings after a government change stay to the right of its line.
+        # Use noon of each group's first sitting day. This keeps groups after
+        # a government change to the right of the event line.
         x = spans["min"] + pd.Timedelta(hours=12)
     else:
         x = spans["min"] + (spans["max"] - spans["min"]) / 2
@@ -1177,9 +1177,11 @@ def relation_trend_figure(
 
     subject, recipient = TREND_PARTY_PHRASES[focus]
     question = f"Wem {subject} dazwischen?" if from_focus else f"Wer ruft {recipient} dazwischen?"
+    subtitle = ("Wochenweise, bei Regierungswechsel geteilt" if aggregation == TREND_WEEK
+                else f"Zusammengefasst nach {aggregation}")
     finish_figure(figure, unit)
     figure.update_layout(
-        title=f"{question}<br><sup>Zusammengefasst nach {aggregation}</sup>",
+        title=f"{question}<br><sup>{subtitle}</sup>",
         # One vertical line shows all parties of the nearest sittings, also across long breaks.
         hovermode="x unified", hoverdistance=-1, spikedistance=-1,
         barmode="group", legend_title_text="",
@@ -1198,7 +1200,7 @@ def relation_trend_figure(
         figure.update_xaxes(
             tickformat="%m/%Y" if (end - start).days < 1_500 else "%Y",
             hoverformat={
-                TREND_WEEK: "Sitzungswoche ab %d.%m.%Y", TREND_MONTH: "%m/%Y",
+                TREND_WEEK: "Sitzungen ab %d.%m.%Y", TREND_MONTH: "%m/%Y",
                 TREND_QUARTER: "Q%q %Y", TREND_YEAR: "%Y",
             }[aggregation],
         )
