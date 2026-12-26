@@ -1177,11 +1177,12 @@ def relation_trend_figure(
 
     subject, recipient = TREND_PARTY_PHRASES[focus]
     question = f"Wem {subject} dazwischen?" if from_focus else f"Wer ruft {recipient} dazwischen?"
-    subtitle = ("Wochenweise, bei Regierungswechsel geteilt" if aggregation == TREND_WEEK
-                else f"Zusammengefasst nach {aggregation}")
+    title = question
+    if aggregation != TREND_WEEK:
+        title += f"<br><sup>Zusammengefasst nach {aggregation}</sup>"
     finish_figure(figure, unit)
     figure.update_layout(
-        title=f"{question}<br><sup>{subtitle}</sup>",
+        title=title,
         # One vertical line shows all parties of the nearest sittings, also across long breaks.
         hovermode="x unified", hoverdistance=-1, spikedistance=-1,
         barmode="group", legend_title_text="",
