@@ -1164,7 +1164,7 @@ def interruption_matrix(frame: pd.DataFrame, normalize_seats: bool,
     figure.update_layout(
         template=PLOT_TEMPLATE, autosize=True,
         height=HEATMAP_MARGIN["t"] + HEATMAP_GRID_PX + HEATMAP_MARGIN["b"],
-        title={"y": 0.97, "yanchor": "top"}, margin=HEATMAP_MARGIN,
+        title={"y": 1, "yanchor": "top", "pad": {"t": 38}}, margin=HEATMAP_MARGIN,
         coloraxis_colorbar={"x": 1, "xanchor": "left", "xpad": 14, "thickness": 18,
                             "title": {"side": "right"}},
     )
@@ -1642,6 +1642,7 @@ FORCE_LIGHT_MODE_JS = """
                 "margin.b": bottom,
                 "margin.autoexpand": false,
                 "title.text": title ? "Wer unterbricht wen?" + range : null,
+                "title.pad.t": 22,
                 "xaxis.tickangle": 35,
                 "xaxis.title.standoff": 8,
                 "xaxis.domain": [0, 1],
