@@ -880,6 +880,14 @@ def interruptor_lollipop(totals: pd.Series, primary_parties: pd.Series) -> go.Fi
         stem_x, stem_y = stems.setdefault(color, ([], []))
         stem_x.extend([0, count, None])
         stem_y.extend([name, name, None])
+    # Plotly only shows tooltips at data points, so put invisible ones along the stems.
+    step = top.max() / 100
+    hover_points = [
+        (x, name, party, count, color)
+        for (name, count), party, color in zip(top.items(), parties, colors)
+        for x in np.arange(0, count, step)
+    ]
+    hover_x, hover_names, hover_parties, hover_counts, hover_colors = zip(*hover_points)
 
     figure = go.Figure([
         *[
@@ -889,6 +897,12 @@ def interruptor_lollipop(totals: pd.Series, primary_parties: pd.Series) -> go.Fi
             )
             for color, (stem_x, stem_y) in stems.items()
         ],
+        go.Scatter(
+            x=hover_x, y=hover_names, mode="markers",
+            marker={"color": hover_colors, "size": 12, "opacity": 0},
+            customdata=list(zip(hover_parties, hover_counts)),
+            hovertemplate="%{y}<br>%{customdata[0]}<br>%{customdata[1]:,} Zwischenrufe<extra></extra>",
+        ),
         go.Scatter(
             x=top.values, y=top.index, mode="markers",
             marker={
@@ -903,7 +917,9 @@ def interruptor_lollipop(totals: pd.Series, primary_parties: pd.Series) -> go.Fi
     figure.update_layout(
         template=PLOT_TEMPLATE, height=620,
         title="<b>Abgeordnete mit den meisten Zwischenrufen</b>",
-        xaxis_title="Zwischenrufe",
+        xaxis={"title": "Zwischenrufe", "range": [0, top.max() * 1.07]},
+        # The full toolbar wraps into several rows and covers the longest stem's dot.
+        modebar_remove=["zoom", "pan", "select", "lasso", "zoomIn", "zoomOut", "autoScale"],
         yaxis={
             "categoryorder": "array", "categoryarray": top.index.tolist(),
             "ticklabelstandoff": 8, "automargin": True,
