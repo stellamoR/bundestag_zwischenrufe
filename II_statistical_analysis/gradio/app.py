@@ -8,7 +8,9 @@ import html
 import re
 from urllib.parse import quote
 import warnings
+from collections import deque
 from dataclasses import dataclass
+from math import sqrt
 from pathlib import Path
 
 import gradio as gr
@@ -805,8 +807,13 @@ def matching_date_preset(start: str, end: str) -> str:
     )
 
 
+PEOPLE_LOLLIPOP = "Lollipop"
+PEOPLE_SWARM = "Beeswarm nach Partei"
+
+
 def load_interruptor_embed(
-    start: str, end: str, person: str | None, request: gr.Request,
+    start: str, end: str, person: str | None, chart: str, show_boxplots: bool, log_scale: bool,
+    request: gr.Request,
 ):
     query = request.query_params
     if query.get("embed") == "1" and query.get("view") == "people":
@@ -818,12 +825,13 @@ def load_interruptor_embed(
         person = query.get("person") or person
     return (
         matching_date_preset(start, end), start, end,
-        *render_interruptors(start, end, person),
+        *render_interruptors(start, end, person, chart, show_boxplots, log_scale),
     )
 
 
 def render_interruptors(
     start_value: str, end_value: str, selected_person: str | None,
+    chart: str = PEOPLE_LOLLIPOP, show_boxplots: bool = False, log_scale: bool = False,
 ) -> tuple[str, go.Figure, dict, str]:
     start, end = parse_date_range(start_value, end_value)
     frame = DATA.interruptions.loc[DATA.interruptions["date"].between(start, end)].copy()
@@ -848,19 +856,10 @@ def render_interruptors(
         ranking.sort_values("interruptions", ascending=False)
         .drop_duplicates("comment_name").set_index("comment_name")["comment_party"]
     )
-    top = totals.head(20).sort_values()
-    parties = primary_parties.reindex(top.index)
-    figure = go.Figure(go.Bar(
-        x=top.values, y=top.index, orientation="h",
-        marker_color=[PARTY_COLORS.get(party, "#7a7a7a") for party in parties],
-        customdata=parties,
-        hovertemplate="%{y}<br>%{customdata}<br>%{x:,} Zwischenrufe<extra></extra>",
-    ))
-    figure.update_layout(
-        template=PLOT_TEMPLATE, height=620, title="Aktivste namentlich zugeordnete Zwischenrufende",
-        xaxis_title="Zwischenrufe", yaxis_title=None, showlegend=False,
-        margin={"l": 175, "r": 25, "t": 75, "b": 55},
-    )
+    if chart == PEOPLE_SWARM:
+        figure = interruptor_swarm(totals, primary_parties, show_boxplots, log_scale)
+    else:
+        figure = interruptor_lollipop(totals, primary_parties)
     summary = (
         f"**{start:%d.%m.%Y}–{end:%d.%m.%Y}** · "
         f"**{len(named):,}** namentlich zugeordnete Zwischenrufe · "
@@ -870,6 +869,158 @@ def render_interruptors(
         summary, figure, gr.update(choices=people, value=person),
         representative_interruptions(named, person),
     )
+
+
+def interruptor_lollipop(totals: pd.Series, primary_parties: pd.Series) -> go.Figure:
+    top = totals.head(20).sort_values()
+    parties = primary_parties.reindex(top.index)
+    colors = [PARTY_COLORS.get(party, "#7a7a7a") for party in parties]
+    stems = {}
+    for (name, count), color in zip(top.items(), colors):
+        stem_x, stem_y = stems.setdefault(color, ([], []))
+        stem_x.extend([0, count, None])
+        stem_y.extend([name, name, None])
+
+    figure = go.Figure([
+        *[
+            go.Scatter(
+                x=stem_x, y=stem_y, mode="lines", line={"color": color, "width": 2},
+                hoverinfo="skip",
+            )
+            for color, (stem_x, stem_y) in stems.items()
+        ],
+        go.Scatter(
+            x=top.values, y=top.index, mode="markers",
+            marker={
+                "color": colors,
+                "size": 12,
+                "line": {"color": "white", "width": 1},
+            },
+            customdata=parties,
+            hovertemplate="%{y}<br>%{customdata}<br>%{x:,} Zwischenrufe<extra></extra>",
+        ),
+    ])
+    figure.update_layout(
+        template=PLOT_TEMPLATE, height=620,
+        title="<b>Abgeordnete mit den meisten Zwischenrufen</b>",
+        xaxis_title="Zwischenrufe",
+        yaxis={
+            "categoryorder": "array", "categoryarray": top.index.tolist(),
+            "ticklabelstandoff": 8, "automargin": True,
+        },
+        showlegend=False, margin={"l": 175, "r": 25, "t": 75, "b": 55},
+    )
+    return figure
+
+
+def swarm_offsets(positions: np.ndarray, spacing: float) -> list[float]:
+    """Pack dots on either side of the group center at fixed horizontal positions."""
+    previous = deque()
+    offsets = []
+    for x in positions:
+        while previous and x - previous[0][0] >= spacing:
+            previous.popleft()
+        blocked = []
+        for prior_x, prior_y in previous:
+            distance = sqrt(spacing**2 - (x - prior_x)**2)
+            blocked.append((prior_y - distance, prior_y + distance))
+        # Join overlapping intervals before finding the nearest free position to zero.
+        joined = []
+        for low, high in sorted(blocked):
+            if joined and low < joined[-1][1]:
+                joined[-1] = (joined[-1][0], max(high, joined[-1][1]))
+            else:
+                joined.append((low, high))
+        offset = 0.0
+        for low, high in joined:
+            if low < 0 < high:
+                offset = low if -low <= high else high
+                break
+        offsets.append(offset)
+        previous.append((x, offset))
+    return offsets
+
+
+def local_density(positions: np.ndarray, bandwidth: float) -> np.ndarray:
+    """Return roughly how many dots lie around each position, including itself."""
+    distances = (positions[:, None] - positions[None, :]) / bandwidth
+    return np.exp(-distances**2 / 2).sum(axis=1)
+
+
+def interruptor_swarm(
+    totals: pd.Series, primary_parties: pd.Series, show_boxplots: bool, log_scale: bool = False,
+) -> go.Figure:
+    people = totals.rename("count").to_frame()
+    people["party"] = primary_parties.reindex(people.index)
+    people = people.sort_index().sort_values("count", kind="stable")
+    parties = [party for party in PARTIES if people["party"].eq(party).any()]
+    parties += sorted(set(people["party"]) - set(parties))
+    if log_scale:
+        axis_min, axis_max = -0.08, max(0.25, np.log10(totals.max())) + 0.08
+        xaxis = {"type": "log", "title": "Zwischenrufe (logarithmisch)"}
+    else:
+        axis_max = totals.max() * 1.03
+        axis_min = -0.03 * totals.max()
+        xaxis = {"type": "linear", "title": "Zwischenrufe", "zeroline": False}
+    swarms = {}
+    for party in parties:
+        members = people.loc[people["party"].eq(party), "count"]
+        values = np.log10(members.to_numpy()) if log_scale else members.to_numpy()
+        swarms[party] = members, (values - axis_min) / (axis_max - axis_min)
+    if log_scale:
+        # Pack for a narrow chart. On wider screens the same dots have more horizontal room.
+        offsets_by_party = {
+            party: np.array(swarm_offsets(positions * 215, spacing=6))
+            for party, (_, positions) in swarms.items()
+        }
+    else:
+        # Most people sit close to zero here, where packed dots would stack up to columns
+        # thousands of pixels tall. Scatter them instead, wider where there are more people.
+        rng = np.random.default_rng(0)
+        densities = {
+            party: local_density(positions, bandwidth=0.015)
+            for party, (_, positions) in swarms.items()
+        }
+        densest = max(density.max() for density in densities.values())
+        offsets_by_party = {
+            party: rng.uniform(-1, 1, len(density)) * (4 + 46 * np.sqrt(density / densest))
+            for party, density in densities.items()
+        }
+
+    figure = go.Figure()
+    centers = []
+    row_end = 0.0
+    for party, (members, _) in swarms.items():
+        offsets = offsets_by_party[party]
+        center = row_end + max(20, 12 - offsets.min())
+        row_end = center + max(20, 12 + offsets.max())
+        centers.append(center)
+        color = PARTY_COLORS.get(party, "#7a7a7a")
+        figure.add_trace(go.Scatter(
+            x=members.to_numpy(), y=center + offsets, mode="markers",
+            marker={"color": color, "size": 5, "opacity": 1 if log_scale else 0.55},
+            name=party, customdata=members.index.to_list(),
+            hovertemplate="%{customdata}<br>%{x:d} Zwischenrufe<extra>%{fullData.name}</extra>",
+        ))
+        if show_boxplots:
+            rgb = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+            figure.add_trace(go.Box(
+                x=members.to_numpy(), y=np.full(len(members), center), orientation="h",
+                width=18, boxpoints=False, line={"color": color, "width": 1.5},
+                fillcolor=f"rgba({rgb[0]},{rgb[1]},{rgb[2]},0.22)", hoverinfo="skip",
+            ))
+
+    figure.update_layout(
+        template=PLOT_TEMPLATE, title="Zwischenrufe pro Person und Partei",
+        height=max(430, int(np.ceil(row_end)) + 105), showlegend=False, hovermode="closest",
+        xaxis={**xaxis, "range": [axis_min, axis_max]},
+        yaxis={
+            "range": [row_end, 0], "tickvals": centers, "ticktext": parties,
+            "automargin": True, "ticklabelstandoff": 8, "showgrid": False, "zeroline": False,
+        },
+        margin={"l": 88, "r": 18, "t": 55, "b": 50},
+    )
+    return figure
 
 
 def selected_range(use_period: bool, period: str, start_value: str,
@@ -1495,7 +1646,10 @@ FORCE_LIGHT_MODE_JS = """
             };
         }
         if (ranking) {
-            layout["title.text"] = "Aktivste Zwischenrufende";
+            if (original.title?.text) {
+                layout["title.text"] = original.title.text.replace("meisten Zwischenrufen", "meisten<br>Zwischenrufen");
+                layout["margin.t"] = 54;
+            }
             layout["margin.l"] = 48;
         } else {
             const title = original.title?.text;
@@ -2277,6 +2431,13 @@ def build_app() -> gr.Blocks:
                             elem_classes="embed-refresh",
                         )
                     with gr.Column(scale=2, elem_classes=["plot-panel", "people-ranking"]):
+                        with gr.Row(elem_classes="embed-exclude"):
+                            interruptor_chart = gr.Radio(
+                                choices=[PEOPLE_LOLLIPOP, PEOPLE_SWARM],
+                                value=PEOPLE_LOLLIPOP, label="Darstellung",
+                            )
+                            interruptor_log = gr.Checkbox(label="Logarithmische Skala", visible=False)
+                            interruptor_boxplots = gr.Checkbox(label="Boxplots überlagern", visible=False)
                         interruptor_ranking = gr.Plot(show_label=False)
                     with gr.Column(scale=1, min_width=0, elem_classes="people-examples"):
                         gr.Markdown("## Interessante Zwischenrufe")
@@ -2374,7 +2535,10 @@ def build_app() -> gr.Blocks:
                          detail_color_max, *trend_inputs]
         latest_inputs = [latest_view, latest_callout_count]
         latest_outputs = [latest_summary, latest_plot, latest_callouts]
-        interruptor_inputs = [interruptor_start, interruptor_end, interruptor_person]
+        interruptor_inputs = [
+            interruptor_start, interruptor_end, interruptor_person, interruptor_chart, interruptor_boxplots,
+            interruptor_log,
+        ]
         interruptor_outputs = [
             interruptor_summary, interruptor_ranking, interruptor_person,
             interruptor_examples,
@@ -2426,7 +2590,12 @@ def build_app() -> gr.Blocks:
             inputs=[interruptor_start, interruptor_end],
             outputs=interruptor_preset,
         ).then(render_interruptors, inputs=interruptor_inputs, outputs=interruptor_outputs)
-        interruptor_person.input(
+        interruptor_chart.input(
+            lambda chart: [gr.update(visible=chart == PEOPLE_SWARM)] * 2,
+            inputs=interruptor_chart, outputs=[interruptor_log, interruptor_boxplots],
+        ).then(render_interruptors, inputs=interruptor_inputs, outputs=interruptor_outputs)
+        gr.on(
+            [interruptor_person.input, interruptor_log.input, interruptor_boxplots.input],
             render_interruptors, inputs=interruptor_inputs, outputs=interruptor_outputs,
         )
         refresh_year.click(render_year_plot, inputs=year_inputs, outputs=year_plot)
