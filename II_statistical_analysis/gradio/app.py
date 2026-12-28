@@ -1154,9 +1154,10 @@ def interruption_matrix(frame: pd.DataFrame, normalize_seats: bool,
         units = "Zwischenrufe je Sitz"
     elif normalize_sentences:
         units = "Zwischenrufe je 1.000 Sätze"
+    value_format = ".2f" if normalize_seats or normalize_sentences else ".0f"
     figure = px.imshow(
         matrix, color_continuous_scale="Blues", aspect="equal",
-        text_auto=".2f" if show_values else False,
+        text_auto=value_format if show_values else False,
         title=f"Wer unterbricht wen? - {units}",
         labels={"x": "Rede von …", "y": "Zwischenruf von …", "color": units},
     )
