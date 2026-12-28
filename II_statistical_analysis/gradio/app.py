@@ -745,7 +745,9 @@ def representative_interruptions(frame: pd.DataFrame, person: str, limit: int = 
         text = html.escape(str(row["comment_text"]))
         party = html.escape(str(row["comment_party"]))
         speaker = html.escape(str(row["interrupted_speaker"]))
-        speaker_party = html.escape(str(row["interrupted_speaker_party"]))
+        # Interruptions during a chair turn have no interrupted party.
+        speaker_party = (f" ({html.escape(str(row['interrupted_speaker_party']))})"
+                         if pd.notna(row["interrupted_speaker_party"]) else "")
         if "protocol_id" in row and pd.notna(row["protocol_id"]):
             period, sitting = str(row["protocol_id"]).split("/", maxsplit=1)
             protocol_label = f"BT-PlPr. {int(period)}/{int(sitting)}"
@@ -759,7 +761,7 @@ def representative_interruptions(frame: pd.DataFrame, person: str, limit: int = 
         entries.append(
             f"> **„{text}“**\n>\n"
             f"> {row['date']:%d.%m.%Y} · **{html.escape(person)} ({party})** "
-            f"während der Rede von **{speaker} ({speaker_party})** · "
+            f"während der Rede von **{speaker}{speaker_party}** · "
             f"[{protocol_label}]({protocol_url})"
         )
     return "\n\n".join(entries)
@@ -1804,6 +1806,10 @@ FORCE_LIGHT_MODE_JS = """
 
             const row = panel.parentElement;
             if (requestedView === "people" && panel.classList.contains("people-controls")) {
+                const person = row.parentElement.querySelector(".person-control");
+                if (person && person.parentElement !== panel) {
+                    panel.append(person);
+                }
                 const plot = document.documentElement.dataset.peoplePlot;
                 const output = row.parentElement.querySelector(
                     {ranking: ".people-ranking", examples: ".people-examples"}[plot]
@@ -2034,7 +2040,7 @@ CSS = f"""
 .info-button:hover {{background: #f7f8fa !important; border-color: #9ca3ad !important;}}
 .info-panel {{border: 1px solid #d9dde3; border-radius: 14px; padding: 18px 22px; margin: 8px 0 18px !important; background: #f8f9fb;}}
 .source-notice {{color: #5f6570; font-size: 0.85em; margin-top: 12px !important;}}
-.control-section {{margin: 8px 0 -4px !important;}}
+.control-section {{margin: 8px 0 -4px !important; overflow: visible !important;}}
 .control-section h3 {{font-size: 0.9rem !important; letter-spacing: 0.02em; color: #5f6570;}}
 .year-input-row {{flex-wrap: nowrap !important;}}
 .year-input-row > * {{min-width: 0 !important;}}
@@ -2427,6 +2433,21 @@ def build_app() -> gr.Blocks:
                 interruptor_summary = gr.Markdown(elem_classes="people-summary")
                 with gr.Row(elem_classes=["desktop-row", "people-row"]):
                     with gr.Column(scale=1, elem_classes=["control-panel", "people-controls"]):
+                        gr.Markdown(
+                            "### Darstellung",
+                            elem_classes=["control-section", "embed-plot-type"],
+                        )
+                        interruptor_chart = gr.Dropdown(
+                            [PEOPLE_LOLLIPOP, PEOPLE_SWARM], value=PEOPLE_LOLLIPOP,
+                            show_label=False, allow_custom_value=False, filterable=False,
+                            elem_classes="embed-plot-type",
+                        )
+                        interruptor_log = gr.Checkbox(
+                            label="Logarithmische Skala", visible=False, elem_classes="embed-plot-type",
+                        )
+                        interruptor_boxplots = gr.Checkbox(
+                            label="Boxplots überlagern", visible=False, elem_classes="embed-plot-type",
+                        )
                         gr.Markdown("### Zeitraum", elem_classes=["control-section", "option-range"])
                         interruptor_preset = gr.Dropdown(
                             choices=[CUSTOM_YEAR_RANGE, *DATE_RANGE_PRESETS],
@@ -2443,24 +2464,11 @@ def build_app() -> gr.Blocks:
                                 value=DATE_RANGE_PRESETS[DEFAULT_DATE_PRESET][1], label="Enddatum",
                                 info="JJJJ-MM-TT", min_width=0,
                             )
-                        gr.Markdown("### Person", elem_classes=["control-section", "option-person"])
-                        interruptor_person = gr.Dropdown(
-                            choices=[], value=None, show_label=False,
-                            info="Steuert die Auswahl der Zwischenrufe.",
-                            elem_classes="option-person",
-                        )
                         refresh_interruptors = gr.Button(
                             "Auswertung aktualisieren", variant="primary",
                             elem_classes="embed-refresh",
                         )
                     with gr.Column(scale=2, elem_classes=["plot-panel", "people-ranking"]):
-                        with gr.Row(elem_classes="embed-exclude"):
-                            interruptor_chart = gr.Radio(
-                                choices=[PEOPLE_LOLLIPOP, PEOPLE_SWARM],
-                                value=PEOPLE_LOLLIPOP, label="Darstellung",
-                            )
-                            interruptor_log = gr.Checkbox(label="Logarithmische Skala", visible=False)
-                            interruptor_boxplots = gr.Checkbox(label="Boxplots überlagern", visible=False)
                         interruptor_ranking = gr.Plot(show_label=False)
                     with gr.Column(scale=1, min_width=0, elem_classes="people-examples"):
                         gr.Markdown("## Interessante Zwischenrufe")
@@ -2468,6 +2476,14 @@ def build_app() -> gr.Blocks:
                             "Automatisch ausgewählt: konkretere Formulierungen und möglichst unterschiedliche Zurufe.",
                             elem_classes="dashboard-subtitle",
                         )
+                        # Only affects the examples. Embeds move it to the control panel.
+                        with gr.Column(elem_classes="person-control"):
+                            gr.Markdown("### Person", elem_classes=["control-section", "option-person"])
+                            interruptor_person = gr.Dropdown(
+                                choices=[], value=None, show_label=False,
+                                info="Steuert die Auswahl der Zwischenrufe.",
+                                elem_classes="option-person",
+                            )
                         interruptor_examples = gr.Markdown(elem_classes="callout-list")
                 gr.Markdown(
                     "**Hinweis:** Namen und Parteien werden automatisiert aus amtlichen "
