@@ -8,7 +8,7 @@ import json
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -521,7 +521,7 @@ def trim_comment_text(value: str) -> str:
     return value
 
 
-def comments_from_text(text: str, resolver: MemberResolver) -> list[dict[str, Any]]:
+def extract_comments(text: str, resolver: MemberResolver) -> list[dict[str, Any]]:
     comments: list[dict[str, Any]] = []
     searchable = text + "\n"
     for match in INTERRUPTION_SUFFIX_PATTERN.finditer(searchable):
@@ -529,7 +529,11 @@ def comments_from_text(text: str, resolver: MemberResolver) -> list[dict[str, An
         raw_field = searchable[field_start : match.start()]
         party = match.group("party")
         party = "CDU/CSU" if party in {"CDU", "CSU"} else party
-        if ADDRESSEE_PATTERN.search(raw_field[-90:]):
+        address_field = raw_field[-90:]
+        reply = NAMED_COUNTERCALL_PATTERN.search(address_field)
+        if reply:
+            address_field = reply.group(0)
+        if ADDRESSEE_PATTERN.search(address_field):
             continue
         resolution = resolver.resolve(raw_field, party)
         if resolution is None:
@@ -615,6 +619,83 @@ def comments_from_text(text: str, resolver: MemberResolver) -> list[dict[str, An
                         "preceding_context": text[: match.start()],
                     }
                 )
+    return comments
+
+
+# Allow repair only at a recognised annotation boundary with a rostered caller.
+ANNOTATION_BOUNDARY = r"(?:\(|[–—]|(?<=\s)-)\s*"
+CALLER_FIELD = r"(?P<caller>[^()\[\]:;–—]{1,100}?)\s*"
+ANNOTATION_PARTY = rf"\[(?P<party>{PARTY_PATTERN})"
+MISSING_PARTY_BRACKET = re.compile(
+    ANNOTATION_BOUNDARY + CALLER_FIELD + ANNOTATION_PARTY + r"(?P<gap>[ \t\u00a0\n]*)(?=[:)])"
+)
+CHAIR_DIRECTION = re.compile(
+    ANNOTATION_BOUNDARY + CALLER_FIELD + ANNOTATION_PARTY
+    + r"\]\s*,\s*an den Sitzungsvorstand gewandt\s*(?=:)"
+)
+NAMED_BARE_CALLOUT = re.compile(
+    r"(?:^|[–—]|(?<=\s)-)\s*(?:Zuruf|Gegenruf)e?\s+d(?:er|es)\s+Abg\.\s+"
+    + CALLER_FIELD + ANNOTATION_PARTY + r"\](?=\s*(?:[–—]|\s-\s|$))"
+)
+NAMED_COUNTERCALL_PATTERN = re.compile(
+    r"[–—]\s*Gegenruf\s+d(?:er|es)\s+Abg\.\s+[^:;()\[\]–—]+$"
+)
+CALLER_PREFIX_PATTERN = re.compile(
+    r"\s*(?:(?:Zuruf|Gegenruf)e?\s+d(?:er|es)\s+Abg\.\s*)?(?:Dr\.\s*)?$"
+)
+ANNOTATION_BLOCK = re.compile(r"\([^()\r]{0,1000}\)")
+
+
+def annotation_caller(
+    match: re.Match[str], resolver: MemberResolver,
+) -> tuple[str, str] | None:
+    raw_name = match["caller"]
+    party = normalize_party(match["party"])
+    if party is None:
+        return None
+    member = resolver.resolve(raw_name, party)
+    if member is None or not CALLER_PREFIX_PATTERN.fullmatch(raw_name[:member.start]):
+        return None
+    return member.name, party
+
+
+def comments_from_text(text: str, resolver: MemberResolver) -> list[dict[str, Any]]:
+    def supply_bracket(match: re.Match[str]) -> str:
+        if not annotation_caller(match, resolver):
+            return match.group()
+        gap = match["gap"]
+        return match.group().removesuffix(gap) + "]" + gap
+
+    def remove_chair_direction(match: re.Match[str]) -> str:
+        if not annotation_caller(match, resolver):
+            return match.group()
+        return match.group().split("]", 1)[0] + "]"
+
+    updated = CHAIR_DIRECTION.sub(remove_chair_direction, MISSING_PARTY_BRACKET.sub(supply_bracket, text))
+    comments = extract_comments(updated, resolver)
+    # The legacy extractor uses this spelling normalisation for name-only notices.
+    # Scan those same offsets so a repaired annotation already counted is not added twice.
+    normalized = updated.replace("der LINKEN", "DIE LINKE")
+    existing = Counter(
+        (len(row["preceding_context"]), row["commentator"]["name"], row["commentator"]["party"])
+        for row in comments if not row["text"]
+    )
+    for block in ANNOTATION_BLOCK.finditer(normalized):
+        for annotation in NAMED_BARE_CALLOUT.finditer(block.group()[1:-1]):
+            identity = annotation_caller(annotation, resolver)
+            if identity is None:
+                continue
+            key = (block.start(), *identity)
+            if existing[key]:
+                existing[key] -= 1
+                continue
+            name, party = identity
+            comments.append({
+                "commentator": {"name": name, "party": party},
+                "text": "",
+                "quote_complete": True,
+                "preceding_context": updated[:block.start()],
+            })
     return comments
 
 

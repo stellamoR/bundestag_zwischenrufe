@@ -990,7 +990,7 @@ def interruption_matrix(frame: pd.DataFrame, normalize_seats: bool,
     figure = px.imshow(
         matrix, color_continuous_scale="Blues", aspect="equal",
         text_auto=".2f" if show_values else False,
-        title=f"Wer unterbricht wen? · {units}",
+        title=f"Wer unterbricht wen? - {units}",
         labels={"x": "Rede von …", "y": "Zwischenruf von …", "color": units},
     )
     # The x-axis sits on top, so its title needs room below the figure title.
@@ -1270,6 +1270,10 @@ def render_detail_plot(plot_type: str, custom_dates: bool, period: str,
                   frame, normalize_seats, normalize_sentences,
                   selected_parties, show_values, color_max,
               ))
+    date_range = f"{start:%d.%m.%Y}" if start == end else f"{start:%d.%m.%Y} - {end:%d.%m.%Y}"
+    range_label = date_range if custom_dates else f"{period}. Bundestag"
+    if figure.layout.title.text:
+        figure.update_layout(title_text=f"{figure.layout.title.text}<br><sup>{range_label}</sup>")
     summary = (
         f"**{start.date():%d.%m.%Y}–{end.date():%d.%m.%Y}** · "
         f"**{len(frame):,}** Zwischenrufe"
@@ -1458,7 +1462,10 @@ FORCE_LIGHT_MODE_JS = """
         };
         if (heatmap) {
             const left = 91;
-            const top = compactPair ? 81 : 105;
+            const title = original.title?.text;
+            const rangeStart = title?.indexOf("<br>") ?? -1;
+            const range = rangeStart >= 0 ? title.slice(rangeStart) : "";
+            const top = compactPair ? 81 : 105 + (range ? 20 : 0);
             const bottom = 70;
             return {
                 ...layout,
@@ -1467,7 +1474,7 @@ FORCE_LIGHT_MODE_JS = """
                 "margin.t": top,
                 "margin.b": bottom,
                 "margin.autoexpand": false,
-                "title.text": compactPair ? null : "Wer unterbricht wen?",
+                "title.text": title ? "Wer unterbricht wen?" + range : null,
                 "xaxis.tickangle": 35,
                 "xaxis.title.standoff": 8,
                 "xaxis.domain": [0, 1],
@@ -1508,6 +1515,9 @@ FORCE_LIGHT_MODE_JS = """
                 layout["xaxis.title.text"] = "";
             }
             if (requestedView === "relationships" && original.showlegend === false) {
+                if (title?.includes("<br>")) {
+                    layout["margin.t"] = 54;
+                }
                 layout["xaxis.tickangle"] = -25;
             }
             if (original.showlegend !== false &&
