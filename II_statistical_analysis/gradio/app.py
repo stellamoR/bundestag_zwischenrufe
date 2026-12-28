@@ -918,8 +918,6 @@ def interruptor_lollipop(totals: pd.Series, primary_parties: pd.Series) -> go.Fi
         template=PLOT_TEMPLATE, height=620,
         title="<b>Abgeordnete mit den meisten Zwischenrufen</b>",
         xaxis={"title": "Zwischenrufe", "range": [0, top.max() * 1.07]},
-        # The full toolbar wraps into several rows and covers the longest stem's dot.
-        modebar_remove=["zoom", "pan", "select", "lasso", "zoomIn", "zoomOut", "autoScale"],
         yaxis={
             "categoryorder": "array", "categoryarray": top.index.tolist(),
             "ticklabelstandoff": 8, "automargin": True,
@@ -1546,67 +1544,9 @@ Für die amtlichen Ausgangsdokumente gelten die Hinweise des Deutschen
 Bundestages.
 """
 
-# Gradio follows the system's dark mode unless the URL asks for the light theme.
-FORCE_LIGHT_MODE_JS = """
-() => {
-    const url = new URL(window.location.href);
-    const embedMode = url.searchParams.get("embed") === "1";
-    document.documentElement.classList.toggle("embed-mode", embedMode);
-
-    if (url.searchParams.get("__theme") !== "light") {
-        url.searchParams.set("__theme", "light");
-        window.location.replace(url.href);
-        return;
-    }
-
-    const requestedView = embedMode ? url.searchParams.get("view") : null;
-    let controlsMode = url.searchParams.get("controls") || "open";
-    const showControlsToggle = url.searchParams.get("toggle") !== "0";
-    if (embedMode && url.searchParams.has("options")) {
-        const availableOptions = {
-            timeline: ["period", "dates", "normalize"],
-            relationships: ["values", "period", "dates", "parties", "normalize", "seats", "sentences"],
-            people: ["period", "dates", "person"],
-            trend: ["direction", "focus", "parties", "dates", "aggregation", "chart", "normalize", "events"],
-        }[url.searchParams.get("plot") === "relations-over-time" && requestedView === "relationships"
-            ? "trend" : requestedView] || [];
-        const options = url.searchParams.get("options").toLowerCase().split(",")
-            .map((option) => option.trim())
-            .filter((option) => availableOptions.includes(option));
-        document.documentElement.classList.add("embed-limit-options");
-        options.forEach((option) => document.documentElement.classList.add(`embed-show-${option}`));
-        if (!options.length) {
-            controlsMode = "hidden";
-        }
-    }
-    const tabLabels = {
-        people: "Wer ruft dazwischen?",
-        timeline: "Entwicklung über Zeit",
-        relationships: "Wer unterbricht wen?",
-        current: "Die letzten 30 Tage im Bundestag",
-    };
-    const requestedLabel = tabLabels[requestedView];
-    if (!requestedLabel) {
-        return;
-    }
-
-    if (requestedView === "people") {
-        const plot = url.searchParams.get("plot");
-        document.documentElement.dataset.peoplePlot =
-            ["word-cloud", "examples"].includes(plot) ? "examples" : "ranking";
-    }
-
-    document.documentElement.classList.toggle("embed-compact", url.searchParams.has("color_max"));
-
-    const showLatestExamples = requestedView === "current" && url.searchParams.get("examples") === "1";
-    document.documentElement.classList.toggle("embed-latest-examples", showLatestExamples);
-
-    const narrowViewport = window.matchMedia("(max-width: 600px)");
-    const compactPair = url.searchParams.has("color_max");
-    // The blog also puts its two comparison heatmaps in narrow desktop columns.
-    const touchScreen = window.matchMedia("(any-pointer: coarse)");
-    const chartLayouts = new WeakMap();
-
+# Phone layout of the charts. prerender_embeds.py also puts it into the script for the
+# static charts, so it may only use its arguments, requestedView and compactPair.
+MOBILE_CHART_LAYOUT_JS = """
     const mobileChartLayout = (chart, width, original) => {
         const heatmap = chart.data.some((trace) => trace.type === "heatmap");
         const ranking = requestedView === "people";
@@ -1673,7 +1613,7 @@ FORCE_LIGHT_MODE_JS = """
             const title = original.title?.text;
             if (title?.startsWith("Zwischenrufe je 1.000 gesprochene Sätze")) {
                 layout["title.text"] = "Zwischenrufe je 1.000 Sätze pro Jahr";
-                layout["yaxis.title.text"] = "Je 1.000 gesprochene S?tze";
+                layout["yaxis.title.text"] = "Je 1.000 gesprochene Sätze";
             } else if (title?.startsWith("Zwischenrufe je Sitz nach Partei und Jahr")) {
                 layout["title.text"] = "Zwischenrufe je Sitz nach Partei";
             } else if (title?.startsWith("Zwischenrufe pro Protokolltag")) {
@@ -1710,7 +1650,70 @@ FORCE_LIGHT_MODE_JS = """
         }
         return layout;
     };
+"""
 
+# Gradio follows the system's dark mode unless the URL asks for the light theme.
+FORCE_LIGHT_MODE_JS = """
+() => {
+    const url = new URL(window.location.href);
+    const embedMode = url.searchParams.get("embed") === "1";
+    document.documentElement.classList.toggle("embed-mode", embedMode);
+
+    if (url.searchParams.get("__theme") !== "light") {
+        url.searchParams.set("__theme", "light");
+        window.location.replace(url.href);
+        return;
+    }
+
+    const requestedView = embedMode ? url.searchParams.get("view") : null;
+    let controlsMode = url.searchParams.get("controls") || "open";
+    const showControlsToggle = url.searchParams.get("toggle") !== "0";
+    if (embedMode && url.searchParams.has("options")) {
+        const availableOptions = {
+            timeline: ["period", "dates", "normalize"],
+            relationships: ["values", "period", "dates", "parties", "normalize", "seats", "sentences"],
+            people: ["period", "dates", "person"],
+            trend: ["direction", "focus", "parties", "dates", "aggregation", "chart", "normalize", "events"],
+        }[url.searchParams.get("plot") === "relations-over-time" && requestedView === "relationships"
+            ? "trend" : requestedView] || [];
+        const options = url.searchParams.get("options").toLowerCase().split(",")
+            .map((option) => option.trim())
+            .filter((option) => availableOptions.includes(option));
+        document.documentElement.classList.add("embed-limit-options");
+        options.forEach((option) => document.documentElement.classList.add(`embed-show-${option}`));
+        if (!options.length) {
+            controlsMode = "hidden";
+        }
+    }
+    const tabLabels = {
+        people: "Wer ruft dazwischen?",
+        timeline: "Entwicklung über Zeit",
+        relationships: "Wer unterbricht wen?",
+        current: "Die letzten 30 Tage im Bundestag",
+    };
+    const requestedLabel = tabLabels[requestedView];
+    if (!requestedLabel) {
+        return;
+    }
+
+    if (requestedView === "people") {
+        const plot = url.searchParams.get("plot");
+        document.documentElement.dataset.peoplePlot =
+            ["word-cloud", "examples"].includes(plot) ? "examples" : "ranking";
+    }
+
+    document.documentElement.classList.toggle("embed-compact", url.searchParams.has("color_max"));
+
+    const showLatestExamples = requestedView === "current" && url.searchParams.get("examples") === "1";
+    document.documentElement.classList.toggle("embed-latest-examples", showLatestExamples);
+
+    const narrowViewport = window.matchMedia("(max-width: 600px)");
+    const compactPair = url.searchParams.has("color_max");
+    // The blog also puts its two comparison heatmaps in narrow desktop columns.
+    const touchScreen = window.matchMedia("(any-pointer: coarse)");
+    const chartLayouts = new WeakMap();
+
+""" + MOBILE_CHART_LAYOUT_JS + """
     let chartFrame;
     const scheduleChartLayout = () => {
         if (chartFrame !== undefined) return;
@@ -2014,6 +2017,8 @@ def load_latest_embed(
     return plot_type, summary, plot, callouts
 
 CSS = f"""
+/* Keep only the PNG download in the chart toolbars. */
+.modebar-btn:not([data-title^="Download plot"]) {{display: none !important;}}
 .gradio-container {{width: calc(100% - 48px) !important; max-width: 1680px !important; min-width: 0 !important; margin: 0 auto !important;}}
 .title-row {{align-items: center !important;}}
 .dashboard-title {{margin-bottom: 0 !important;}}

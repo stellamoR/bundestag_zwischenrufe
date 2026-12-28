@@ -1,0 +1,63 @@
+name: Publish static charts
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/publish-static-charts.yml"
+      - "II_statistical_analysis/gradio/**"
+      - "_data/*.parquet"
+      - "_data/bt_period_data.json"
+  # The daily update pushes with GITHUB_TOKEN, which does not trigger "push" workflows.
+  workflow_run:
+    workflows:
+      - Update Bundestag protocols
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: static-charts
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: II_statistical_analysis/gradio/requirements.txt
+
+      - name: Install dashboard dependencies
+        run: python -m pip install -r II_statistical_analysis/gradio/requirements.txt
+
+      - name: Render charts
+        run: python II_statistical_analysis/gradio/prerender_embeds.py _site
+
+      - name: Upload Pages files
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Publish on GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

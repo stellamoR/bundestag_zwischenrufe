@@ -17,6 +17,18 @@ The app reads `_data/speeches.parquet`, `_data/interruptions.parquet`, and
 `_data/bt_period_data.json`. Paths are resolved relative to the repository, so
 the launch command also works from another current directory.
 
+## Static charts for the blog
+
+`prerender_embeds.py` renders the blog's charts without controls to static files:
+
+```powershell
+.\.venv\Scripts\python.exe II_statistical_analysis\gradio\prerender_embeds.py _site
+```
+
+The "Publish static charts" workflow does this after every relevant push and after
+each daily data update, and publishes the files on GitHub Pages. To add a chart,
+add its embed query to `PLOTS` and use its name as `data-plot` in the blog post.
+
 ## Lizenz und Datenquellen
 
 Dieses Projekt (Code, aufbereitete Daten und Auswertungen) steht unter der

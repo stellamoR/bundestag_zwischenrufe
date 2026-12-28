@@ -10,3 +10,4 @@ III_sentiment_analysis/logs/*/*/*/checkpoint*/*
 .space-deploy/
 .space-embed-deploy/
 *.pyc
+_site/
