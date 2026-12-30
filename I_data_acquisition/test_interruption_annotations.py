@@ -53,6 +53,32 @@ class InterruptionAnnotationsTest(unittest.TestCase):
         )
         self.assertEqual(self.comments(source), [("Lisa Badum", "Bei euch genauso!")])
 
+    def test_linke_callers_in_old_and_new_spelling(self):
+        for party in ("der LINKEN", "der Linken", "der\nLinken"):
+            for source, quote in (
+                (f"(Zuruf von {party}: Unglaublich!)", "Unglaublich!"),
+                (f"(Zurufe von {party})", ""),
+            ):
+                rows = PARSER["comments_from_text"](source, self.resolver)
+                self.assertEqual(
+                    [(row["commentator"]["party"], row["text"]) for row in rows],
+                    [("DIE LINKE", quote)],
+                    source,
+                )
+
+    def test_quotes_about_the_linke_keep_their_wording_and_caller(self):
+        source = "(Zuruf von der AfD: Das sagt die Fraktion der Linken!)"
+        rows = PARSER["comments_from_text"](source, self.resolver)
+        self.assertEqual(
+            [(row["commentator"]["party"], row["text"]) for row in rows],
+            [("AfD", "Das sagt die Fraktion der Linken!")],
+        )
+
+    def test_applause_of_the_linke_in_old_and_new_spelling(self):
+        for party in ("der LINKEN", "der Linken", "der\nLinken"):
+            applause = PARSER["applause_from_text"](f"(Beifall bei {party} und der SPD)")
+            self.assertEqual((applause["DIE LINKE"], applause["SPD"]), (1, 1), party)
+
 
 if __name__ == "__main__":
     unittest.main()

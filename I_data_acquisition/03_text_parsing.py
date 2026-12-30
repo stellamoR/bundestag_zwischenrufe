@@ -68,6 +68,11 @@ CALLER_ONLY_PARTY_PATTERN = re.compile(
     rf"\[(?P<bracket_party>{PARTY_PATTERN})\]|(?P<plain_party>{PARTY_PATTERN})",
     flags=re.UNICODE,
 )
+# Protocols print "der LINKEN" until 2023 and "der Linken" afterwards.
+LINKE_GENITIVE = r"\bder\s+L(?:INKEN|inken)\b"
+LINKE_CALLER_PATTERN = re.compile(
+    rf"(\b(?:Zurufe?|Gegenrufe?)\b[^:()\[\]]{{0,200}}?){LINKE_GENITIVE}"
+)
 APPLAUSE_PATTERN = re.compile(
     r"[-–—\s\(]Beifall[\s\S]*?[-–—\)]",
     flags=re.UNICODE,
@@ -555,7 +560,7 @@ def extract_comments(text: str, resolver: MemberResolver) -> list[dict[str, Any]
                 "preceding_context": text[: field_start + resolution.start],
             }
         )
-    normalized_text = re.sub("der LINKEN", "DIE LINKE", text)
+    normalized_text = normalize_linke_callers(text)
     for match in CALLOUT_PATTERN.finditer(normalized_text):
         # Attribute the callout to every party it names, never to one of them.
         announced = normalized_text[match.start() : match.end(1)]
@@ -675,7 +680,7 @@ def comments_from_text(text: str, resolver: MemberResolver) -> list[dict[str, An
     comments = extract_comments(updated, resolver)
     # The legacy extractor uses this spelling normalisation for name-only notices.
     # Scan those same offsets so a repaired annotation already counted is not added twice.
-    normalized = updated.replace("der LINKEN", "DIE LINKE")
+    normalized = normalize_linke_callers(updated)
     existing = Counter(
         (len(row["preceding_context"]), row["commentator"]["name"], row["commentator"]["party"])
         for row in comments if not row["text"]
@@ -699,9 +704,19 @@ def comments_from_text(text: str, resolver: MemberResolver) -> list[dict[str, An
     return comments
 
 
+def normalize_linke_callers(text: str) -> str:
+    """Write the Linke as a caller the way PARTY_PATTERN expects it.
+
+    The mixed-case spelling is only replaced before the colon, so quotes that
+    mention "der Linken" keep their wording.
+    """
+    text = text.replace("der LINKEN", "DIE LINKE")
+    return LINKE_CALLER_PATTERN.sub(r"\1DIE LINKE", text)
+
+
 def applause_from_text(text: str) -> dict[str, int]:
     applause = "".join(APPLAUSE_PATTERN.findall(text))
-    applause = re.sub("der LINKEN", "DIE LINKE", applause)
+    applause = re.sub(LINKE_GENITIVE, "DIE LINKE", applause)
     return {party: applause.count(f" {party}") for party in PARTIES}
 
 
